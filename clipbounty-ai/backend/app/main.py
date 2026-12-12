@@ -5,7 +5,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, HttpUrl, field_validator
 
@@ -15,7 +15,7 @@ APP=FastAPI(title='ClipBounty Clipping API',version='2.0.0')
 DATA=Path(os.getenv('DATA_DIR','/data')); JOBS=DATA/'jobs'; JOBS.mkdir(parents=True,exist_ok=True)
 DB=DATA/'clipbounty.sqlite3'; API_KEY=os.getenv('CLIP_API_KEY','')
 PUBLIC_BASE_URL=os.getenv('PUBLIC_BASE_URL','').rstrip('/')
-MAX_SOURCE_SECONDS=int(os.getenv('MAX_SOURCE_SECONDS','7200')); MAX_SOURCE_BYTES=int(os.getenv('MAX_SOURCE_BYTES',str(3*1024**3)))
+MAX_SOURCE_SECONDS=int(os.getenv('MAX_SOURCE_SECONDS','7200')); MAX_SOURCE_BYTES=int(os.getenv('MAX_SOURCE_BYTES',str(3*1024**3))); MAX_UPLOAD_BYTES=int(os.getenv('MAX_UPLOAD_BYTES',str(500*1024**2)))
 CLIP_COUNT=max(5,min(10,int(os.getenv('CLIP_COUNT','10')))); MIN_CLIP=int(os.getenv('MIN_CLIP_SECONDS','30')); MAX_CLIP=int(os.getenv('MAX_CLIP_SECONDS','55'))
 WHISPER_MODEL=os.getenv('WHISPER_MODEL','small'); WHISPER_DEVICE=os.getenv('WHISPER_DEVICE','cpu'); WHISPER_COMPUTE=os.getenv('WHISPER_COMPUTE_TYPE','int8')
 POOL=ThreadPoolExecutor(max_workers=max(1,int(os.getenv('WORKER_CONCURRENCY','1')))); MODEL=None; MODEL_LOCK=threading.Lock()
@@ -158,18 +158,34 @@ def make_ass(words,start,end,path,preset):
 def process_job(jid):
     job=get_job(jid); folder=JOBS/jid; folder.mkdir(parents=True,exist_ok=True)
     try:
-        job.update(status='processing',stage='transcribing',progress=.03,error=None); save(job)
-        source=folder/'source.mp4'
-        cmd(['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3','-o',str(source),job['url']],timeout=3600)
-        if not source.exists():
-            found=list(folder.glob('source.*'))
-            if not found: raise RuntimeError('The source video could not be downloaded.')
-            source=found[0]
+        job.update(status='processing',stage='downloading' if job.get('source_type')=='url' else 'validating_upload',progress=.03,error=None); save(job)
+        if job.get('source_type') == 'upload':
+            source=folder/job['source_filename']
+            if not source.is_file(): raise RuntimeError('Uploaded source file is missing. Please upload the video again.')
+        else:
+            source=folder/'source.mp4'
+            try:
+                download_args=['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3']
+                cookie_file=os.getenv('YOUTUBE_COOKIES_FILE','').strip()
+                if cookie_file and Path(cookie_file).is_file():
+                    download_args.extend(['--cookies',cookie_file])
+                download_args.extend(['-o',str(source),job['url']])
+                cmd(download_args,timeout=3600)
+            except Exception as download_error:
+                detail=str(download_error)
+                if 'Sign in to confirm you’re not a bot' in detail or 'Sign in to confirm you are not a bot' in detail or 'not a bot' in detail.lower():
+                    raise RuntimeError('YouTube is blocking automated downloads from the server. Upload the video file directly, or try again later. This is a YouTube access restriction, not a transcription error.') from download_error
+                raise
+            if not source.exists():
+                found=list(folder.glob('source.*'))
+                if not found: raise RuntimeError('The source video could not be downloaded.')
+                source=found[0]
         probe=json.loads(cmd(['ffprobe','-v','error','-show_entries','format=duration,size','-of','json',str(source)]))
         duration=float(probe.get('format',{}).get('duration',0)); size=int(float(probe.get('format',{}).get('size',0)))
         if size>MAX_SOURCE_BYTES: raise RuntimeError('Source video exceeds the configured file-size limit.')
         if duration<MIN_CLIP+5: raise RuntimeError(f'Source video must be at least {MIN_CLIP+5} seconds long.')
         if duration>MAX_SOURCE_SECONDS: raise RuntimeError(f'Source video exceeds the {MAX_SOURCE_SECONDS//60}-minute limit.')
+        job.update(stage='extracting_audio',progress=.10); save(job)
         job.update(stage='transcribing',progress=.12); save(job)
         words=transcribe(source); job.update(stage='finding_moments',progress=.28); save(job)
         segments=choose_segments(words,duration,CLIP_COUNT)
@@ -211,10 +227,61 @@ def health():
 @APP.post('/jobs',status_code=202)
 def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
     auth(authorization); safe_source(body.url); jid=uuid.uuid4().hex
-    job={'job_id':jid,'customer_id':body.customer_id,'url':str(body.url),'preset':body.preset,'status':'queued','stage':'queued','progress':0,'error':None,'clips':[],'created_at':now()}
+    job={'job_id':jid,'customer_id':body.customer_id,'url':str(body.url),'source_type':'url','preset':body.preset,'status':'queued','stage':'queued','progress':0,'error':None,'clips':[],'created_at':now()}
     with db() as c: c.execute('INSERT INTO jobs VALUES(?,?,?,?,?)',(jid,body.customer_id,json.dumps(job),job['created_at'],job['created_at']))
     POOL.submit(process_job,jid)
     return {'job_id':jid}
+
+@APP.post('/jobs/upload',status_code=202)
+async def create_upload_job(
+    video: UploadFile = File(...),
+    preset: str = Form(...),
+    customer_id: str = Form(...),
+    authorization: str | None = Header(default=None),
+):
+    """Create a clipping job from a customer-supplied video file (no source-site downloader)."""
+    auth(authorization)
+    if preset not in PRESETS:
+        raise HTTPException(400, 'Unsupported preset')
+    if not customer_id or len(customer_id) > 200:
+        raise HTTPException(400, 'Invalid customer_id')
+    allowed = {'.mp4', '.mov', '.m4v', '.webm', '.mkv'}
+    suffix = Path(video.filename or '').suffix.lower()
+    if suffix not in allowed:
+        raise HTTPException(415, 'Upload an MP4, MOV, M4V, WEBM or MKV video file')
+    jid = uuid.uuid4().hex
+    folder = JOBS / jid
+    folder.mkdir(parents=True, exist_ok=True)
+    filename = 'uploaded-source' + suffix
+    target = folder / filename
+    total = 0
+    try:
+        with target.open('wb') as out:
+            while True:
+                chunk = await video.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, f'Video exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit')
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(400, 'The uploaded video is empty')
+    except Exception:
+        target.unlink(missing_ok=True)
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    finally:
+        await video.close()
+    job = {'job_id': jid, 'customer_id': customer_id, 'source_type': 'upload',
+           'source_filename': filename, 'original_filename': Path(video.filename or filename).name,
+           'preset': preset, 'status': 'queued', 'stage': 'queued', 'progress': 0,
+           'error': None, 'clips': [], 'created_at': now()}
+    with db() as c:
+        c.execute('INSERT INTO jobs VALUES(?,?,?,?,?)', (jid, customer_id, json.dumps(job), job['created_at'], job['created_at']))
+    POOL.submit(process_job, jid)
+    return {'job_id': jid, 'status': 'queued'}
+
 
 @APP.get('/jobs/{job_id}')
 def job_status(job_id:str,authorization:str|None=Header(default=None)):
