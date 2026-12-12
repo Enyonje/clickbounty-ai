@@ -11,7 +11,7 @@ from pydantic import BaseModel, HttpUrl, field_validator
 
 logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'))
 log=logging.getLogger('clipbounty')
-APP=FastAPI(title='ClipBounty Clipping API',version='2.0.0')
+APP=FastAPI(title='ClipBounty Clipping API',version='2.1.1')
 DATA=Path(os.getenv('DATA_DIR','/data')); JOBS=DATA/'jobs'; JOBS.mkdir(parents=True,exist_ok=True)
 DB=DATA/'clipbounty.sqlite3'; API_KEY=os.getenv('CLIP_API_KEY','')
 PUBLIC_BASE_URL=os.getenv('PUBLIC_BASE_URL','').rstrip('/')
@@ -177,7 +177,7 @@ def process_job(jid):
                 if 'sign in to confirm' in lower or 'not a bot' in lower:
                     raise RuntimeError('YouTube is blocking automated downloads from the server. Upload the video file directly, or configure a valid server-side YOUTUBE_COOKIES_FILE. This is a YouTube access restriction, not a transcription error.') from download_error
                 if 'failed to extract any player response' in lower or 'confirm you are on the latest version' in lower:
-                    raise RuntimeError('YouTube extraction failed. This deployment needs the current yt-dlp build; redeploy after updating requirements. If the issue persists, use direct video upload because YouTube may have changed its player or restricted this server.') from download_error
+                    raise RuntimeError('YouTube extraction failed. Check /health for the installed yt-dlp version and Deno availability; this build requires yt-dlp 2026.12.06 plus a JavaScript runtime. If both are present and extraction still fails, YouTube may have changed its player or restricted this server. Use direct video upload as the reliable fallback.') from download_error
                 raise
             if not source.exists():
                 found=list(folder.glob('source.*'))
@@ -230,7 +230,7 @@ def health():
         ytdlp_version=yt_dlp.version.__version__
     except Exception:
         ytdlp_version=None
-    return {'ok':True,'service':'clipbounty-api','version':'2.1.0','yt_dlp':ytdlp_version,'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
+    return {'ok':True,'service':'clipbounty-api','version':'2.1.1','yt_dlp':ytdlp_version,'deno':shutil.which('deno') is not None,'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
 
 @APP.post('/jobs',status_code=202)
 def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
