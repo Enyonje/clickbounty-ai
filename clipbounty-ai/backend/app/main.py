@@ -11,7 +11,7 @@ from pydantic import BaseModel, HttpUrl, field_validator
 
 logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'))
 log=logging.getLogger('clipbounty')
-APP=FastAPI(title='ClipBounty Clipping API',version='2.1.1')
+APP=FastAPI(title='ClipBounty Clipping API',version='2.1.2')
 DATA=Path(os.getenv('DATA_DIR','/data')); JOBS=DATA/'jobs'; JOBS.mkdir(parents=True,exist_ok=True)
 DB=DATA/'clipbounty.sqlite3'; API_KEY=os.getenv('CLIP_API_KEY','')
 PUBLIC_BASE_URL=os.getenv('PUBLIC_BASE_URL','').rstrip('/')
@@ -230,7 +230,12 @@ def health():
         ytdlp_version=yt_dlp.version.__version__
     except Exception:
         ytdlp_version=None
-    return {'ok':True,'service':'clipbounty-api','version':'2.1.1','yt_dlp':ytdlp_version,'deno':shutil.which('deno') is not None,'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
+    try:
+        import av
+        av_version=av.__version__
+    except Exception:
+        av_version=None
+    return {'ok':True,'service':'clipbounty-api','version':'2.1.2','yt_dlp':ytdlp_version,'av':av_version,'deno':shutil.which('deno') is not None,'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
 
 @APP.post('/jobs',status_code=202)
 def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
