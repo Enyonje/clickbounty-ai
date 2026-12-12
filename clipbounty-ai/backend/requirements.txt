@@ -6,3 +6,4 @@ faster-whisper==1.1.1
 opencv-python-headless==4.11.0.86
 requests>=2.31.0
 av==16.1.0
+python-multipart>=0.0.12
