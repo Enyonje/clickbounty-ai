@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: clipbounty-api
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: clipbounty-data
+      mountPath: /data
+      sizeGB: 20
+    envVars:
+      - key: CLIP_API_KEY
+        generateValue: true
+      - key: DATA_DIR
+        value: /data
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: MAX_SOURCE_SECONDS
+        value: "7200"
+      - key: MAX_SOURCE_BYTES
+        value: "3221225472"
+      - key: CLIP_COUNT
+        value: "10"
+      - key: WHISPER_MODEL
+        value: small
+      - key: WHISPER_DEVICE
+        value: cpu
+      - key: WHISPER_COMPUTE_TYPE
+        value: int8
+      - key: WORKER_CONCURRENCY
+        value: "1"

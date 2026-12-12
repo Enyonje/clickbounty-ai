@@ -1,0 +1,118 @@
+/* palette:start */
+/* The one place this site's colours are set. Edit these and the page, the checkout and
+   order complete recolor. Everything else in src/ uses var(--color-*) or var(--ck-*) only.
+   Keep each -fg readable on its colour (4.5:1). */
+:root {
+  --color-bg: #F6B860;
+  --color-surface: color-mix(in srgb, var(--color-fg) 6%, var(--color-bg));
+  --color-fg: #120F0C;
+  --color-muted: color-mix(in srgb, var(--color-fg) 62%, var(--color-bg));
+  --color-accent: #F2A541;
+  --color-accent-fg: #1A1208;
+  --color-border: color-mix(in srgb, var(--color-fg) 20%, var(--color-bg));
+  --color-accent-2: #8FB3E0;
+  --color-accent-2-fg: #000000;
+  /* the site's other colours */
+  --color-primary-press: #DC9331;
+  --color-walnut0: #0D0B08;
+  --color-walnut100: #17140F;
+  --color-walnut150: #1D1914;
+  --color-walnut200: #241F19;
+  --color-walnut300: #2E2820;
+  --color-sand300: #B4AA9C;
+  --color-sand400: #8C8274;
+  --color-bone: #F4EFE7;
+  --color-line-tint: #FFECD2;
+  --color-walnut-0: #0D0B08;
+  --color-walnut-50: #120F0C;
+  --color-walnut-100: #17140F;
+  --color-walnut-150: #1D1914;
+  --color-walnut-200: #241F19;
+  --color-walnut-300: #2E2820;
+  --color-sand-300: #B4AA9C;
+  --color-sand-400: #8C8274;
+  /* neutrals and tints the page and the checkout use */
+  --src-color-shadow: rgba(0, 0, 0, 0.5);
+  --src-ck-text: #111111;
+  --src-ck-black: #000000;
+  --src-ck-white: #ffffff;
+  --src-ck-line: #dedede;
+  --src-ck-check-edge: #d0d0d0;
+  --src-ck-fill: #e5e5e5;
+  --src-ck-panel: #f5f5f5;
+  --src-ck-skeleton: #eeeeee;
+  --src-ck-placeholder: #f2f2f2;
+  --src-ck-body: #333333;
+  --src-ck-subtle: #666666;
+  --src-ck-muted: #707070;
+  --src-ck-muted-cool: #6b7177;
+  --src-ck-icon-soft: #545454;
+  --src-ck-error: #b3261e;
+  --src-ck-error-soft: #fbeae9;
+  --src-ck-paypal: #ffc439;
+}
+/* palette:end */
+
+/* Names the page and the checkout already use, built from the palette block. */
+:root {
+  --color-primary: var(--color-accent);
+  --color-primary-hover: var(--color-bg);
+  --color-primary-ink: var(--color-accent-fg);
+  --color-walnut50: var(--color-fg);
+}
+
+:root {
+  /* The blueprint page's own names for the brand tones and the tints made
+     from them (page.css reads these). */
+  --walnut-0: var(--color-walnut0);
+  --walnut-50: var(--color-walnut50);
+  --walnut-100: var(--color-walnut100);
+  --walnut-150: var(--color-walnut150);
+  --walnut-200: var(--color-walnut200);
+  --walnut-300: var(--color-walnut300);
+  --sand-300: var(--color-sand300);
+  --sand-400: var(--color-sand400);
+  --bone: var(--color-bone);
+
+  --color-field: var(--walnut-50);
+  --color-field-alt: var(--walnut-0);
+  --color-surface: var(--walnut-100);
+  --color-surface-raised: var(--walnut-150);
+  --color-inset: var(--walnut-200);
+  --color-inset-strong: var(--walnut-300);
+  --color-line: rgba(var(--color-line-tint-rgb), 0.09);
+  --color-line-strong: rgba(var(--color-line-tint-rgb), 0.16);
+  --color-line-control: rgba(var(--color-line-tint-rgb), 0.24);
+  --color-text: var(--bone);
+  --color-text-muted: var(--sand-300);
+  --color-text-faint: var(--sand-400);
+  --color-primary-soft: rgba(var(--color-primary-rgb), 0.12);
+  --color-primary-line: rgba(var(--color-primary-rgb), 0.55);
+  --color-accent-soft: rgba(var(--color-accent-2-rgb), 0.14);
+  --color-header: rgba(var(--color-walnut50-rgb), 0.82);
+  --color-shadow: var(--src-color-shadow);
+
+  /* The logo's font off the home page. Page-scoped name: Tailwind's theme
+     namespaces (--font-*) stay untouched on checkout. */
+  --pg-font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  /* Checkout and order complete (the kit's templates) */
+  --ck-text: var(--src-ck-text);
+  --ck-black: var(--src-ck-black);
+  --ck-white: var(--src-ck-white);
+  --ck-line: var(--src-ck-line);
+  --ck-check-edge: var(--src-ck-check-edge);
+  --ck-fill: var(--src-ck-fill);
+  --ck-panel: var(--src-ck-panel);
+  --ck-skeleton: var(--src-ck-skeleton);
+  --ck-placeholder: var(--src-ck-placeholder);
+  --ck-body: var(--src-ck-body);
+  --ck-subtle: var(--src-ck-subtle);
+  --ck-muted: var(--src-ck-muted);
+  --ck-muted-cool: var(--src-ck-muted-cool);
+  --ck-icon-soft: var(--src-ck-icon-soft);
+  --ck-error: var(--src-ck-error);
+  --ck-error-soft: var(--src-ck-error-soft);
+  --ck-paypal: var(--src-ck-paypal);
+}
+

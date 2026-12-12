@@ -1,0 +1,29 @@
+/* The logo outside the home page (checkout and order complete): the page's
+   `.brand` from page.css (Geist 500 at 1.0625rem, a 26 px mark in the
+   primary 10 px from the name) at the same size, with the name in the
+   darkest walnut on the template's white header. Its own class, because
+   page.css only loads on the home page. */
+.chrome-logo {
+  display: inline-flex; align-items: center; gap: 10px;
+  min-height: 44px;
+  color: var(--color-walnut50); text-decoration: none; white-space: nowrap;
+  font: 500 1.0625rem/1.6 var(--pg-font-sans); letter-spacing: -0.02em;
+  -webkit-font-smoothing: antialiased;
+}
+.chrome-logo .logo-mark { display: inline-flex; flex: none; color: var(--color-primary); }
+.chrome-logo .logo-mark svg { display: block; width: 26px; height: 26px; flex: none; }
+
+/* The quiet footer line on checkout and order complete (SiteFooter compact):
+   small muted type in the template's own font, on its own row under any
+   policy links. Two classes, so it outranks the template's `.ck-policies a`. */
+.chrome-foot .chrome-foot-line {
+  flex-basis: 100%;
+  display: flex; flex-wrap: wrap; gap: 4px 16px;
+  margin: 0;
+  font-size: 12px; line-height: 18px;
+  color: var(--ck-subtle);
+}
+.chrome-foot .chrome-foot-line a {
+  font-size: inherit; color: inherit;
+  text-decoration: underline; text-underline-offset: 2px;
+}

@@ -1,0 +1,12 @@
+__pycache__
+*.pyc
+.env
+.venv
+.env.example
+clipbounty-ai/backend/data/
+**/data/jobs/
+*.mp4
+*.mov
+*.mkv
+*.webm
+EOF
