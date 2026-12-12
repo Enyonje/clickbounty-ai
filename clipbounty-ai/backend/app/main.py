@@ -253,10 +253,10 @@ async def create_upload_job(
         raise HTTPException(400, 'Unsupported preset')
     if not customer_id or len(customer_id) > 200:
         raise HTTPException(400, 'Invalid customer_id')
-    allowed = {'.mp4', '.mov', '.m4v', '.webm', '.mkv'}
+    allowed = {'.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi', '.mpeg', '.mpg', '.flv', '.wmv', '.3gp', '.ts', '.mts'}
     suffix = Path(video.filename or '').suffix.lower()
     if suffix not in allowed:
-        raise HTTPException(415, 'Upload an MP4, MOV, M4V, WEBM or MKV video file')
+        raise HTTPException(415, 'Unsupported video format. Accepted: MP4, MOV, M4V, MKV, WEBM, AVI, MPEG, MPG, FLV, WMV, 3GP, TS and MTS.')
     jid = uuid.uuid4().hex
     folder = JOBS / jid
     folder.mkdir(parents=True, exist_ok=True)
@@ -275,6 +275,13 @@ async def create_upload_job(
                 out.write(chunk)
         if total == 0:
             raise HTTPException(400, 'The uploaded video is empty')
+        # Validate the actual media container and require a video stream; do not trust the filename.
+        try:
+            media = json.loads(cmd(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', str(target)], timeout=60))
+        except Exception as exc:
+            raise HTTPException(415, 'The uploaded file is not a readable video. Please upload a valid video file.') from exc
+        if not any(stream.get('codec_type') == 'video' for stream in media.get('streams', [])):
+            raise HTTPException(415, 'The uploaded file does not contain a video stream.')
     except Exception:
         target.unlink(missing_ok=True)
         shutil.rmtree(folder, ignore_errors=True)
