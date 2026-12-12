@@ -165,7 +165,7 @@ def process_job(jid):
         else:
             source=folder/'source.mp4'
             try:
-                download_args=['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3']
+                download_args=['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3','--extractor-retries','3']
                 cookie_file=os.getenv('YOUTUBE_COOKIES_FILE','').strip()
                 if cookie_file and Path(cookie_file).is_file():
                     download_args.extend(['--cookies',cookie_file])
@@ -173,8 +173,11 @@ def process_job(jid):
                 cmd(download_args,timeout=3600)
             except Exception as download_error:
                 detail=str(download_error)
-                if 'Sign in to confirm you’re not a bot' in detail or 'Sign in to confirm you are not a bot' in detail or 'not a bot' in detail.lower():
-                    raise RuntimeError('YouTube is blocking automated downloads from the server. Upload the video file directly, or try again later. This is a YouTube access restriction, not a transcription error.') from download_error
+                lower=detail.lower()
+                if 'sign in to confirm' in lower or 'not a bot' in lower:
+                    raise RuntimeError('YouTube is blocking automated downloads from the server. Upload the video file directly, or configure a valid server-side YOUTUBE_COOKIES_FILE. This is a YouTube access restriction, not a transcription error.') from download_error
+                if 'failed to extract any player response' in lower or 'confirm you are on the latest version' in lower:
+                    raise RuntimeError('YouTube extraction failed. This deployment needs the current yt-dlp build; redeploy after updating requirements. If the issue persists, use direct video upload because YouTube may have changed its player or restricted this server.') from download_error
                 raise
             if not source.exists():
                 found=list(folder.glob('source.*'))
@@ -222,7 +225,12 @@ def startup():
 
 @APP.get('/health')
 def health():
-    return {'ok':True,'service':'clipbounty-api','version':'2.0.0','ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
+    try:
+        import yt_dlp
+        ytdlp_version=yt_dlp.version.__version__
+    except Exception:
+        ytdlp_version=None
+    return {'ok':True,'service':'clipbounty-api','version':'2.1.0','yt_dlp':ytdlp_version,'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
 
 @APP.post('/jobs',status_code=202)
 def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
