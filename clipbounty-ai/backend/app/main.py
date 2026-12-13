@@ -155,8 +155,40 @@ def make_ass(words,start,end,path,preset):
         lines.append(f'Dialogue: 0,{ass_time(st)},{ass_time(en)},Default,,0,0,0,,{text}')
     path.write_text(header+'\n'.join(lines),encoding='utf-8')
 
+DENO_LOCK=threading.Lock()
+DENO_EXTRA_DIRS=[DATA/'bin','/usr/local/bin','/usr/bin',str(Path.home()/'.deno'/'bin'),str(Path.home()/'.local'/'bin')]
+
 def deno_path():
-    return shutil.which('deno')
+    found=shutil.which('deno')
+    if found: return found
+    for d in DENO_EXTRA_DIRS:
+        f=Path(d)/'deno'
+        try:
+            if f.is_file() and os.access(f,os.X_OK):
+                os.environ['PATH']=f"{d}{os.pathsep}{os.environ.get('PATH','')}"  # let yt-dlp subprocesses find it
+                return str(f)
+        except OSError: pass
+    return None
+
+def ensure_deno():
+    """Make sure a Deno binary is usable. If the image lacks it (stale/old Docker build, or Deno
+    installed in an unreadable /root), download it once into the persistent data dir."""
+    with DENO_LOCK:
+        if deno_path(): return True
+        import platform, urllib.request, io
+        arch={'x86_64':'x86_64','amd64':'x86_64','aarch64':'aarch64','arm64':'aarch64'}.get(platform.machine().lower())
+        if not arch: log.error('Unsupported CPU for Deno auto-install: %s',platform.machine()); return False
+        url=f'https://github.com/denoland/deno/releases/latest/download/deno-{arch}-unknown-linux-gnu.zip'
+        try:
+            log.warning('Deno not found; downloading %s',url)
+            bindir=DATA/'bin'; bindir.mkdir(parents=True,exist_ok=True)
+            with urllib.request.urlopen(url,timeout=120) as r: blob=r.read()
+            with zipfile.ZipFile(io.BytesIO(blob)) as z: z.extract('deno',bindir)
+            (bindir/'deno').chmod(0o755)
+            ok=deno_path() is not None
+            log.info('Deno installed to %s: %s',bindir,ok); return ok
+        except Exception:
+            log.exception('Deno auto-install failed'); return False
 
 def ytdlp_base_args():
     args=['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3','--extractor-retries','3']
@@ -176,6 +208,7 @@ def ytdlp_base_args():
 YT_CLIENT_ATTEMPTS=[None,'default,mweb','tv,web_safari','android_vr,web_embedded']
 
 def download_source(url,source):
+    ensure_deno()
     last=None; is_youtube='youtu' in url.lower()
     attempts=YT_CLIENT_ATTEMPTS if is_youtube else [None]
     for clients in attempts:
@@ -262,6 +295,7 @@ def process_job(jid):
 def startup():
     if not API_KEY: log.error('CLIP_API_KEY is missing; authenticated endpoints disabled')
     init_db()
+    threading.Thread(target=ensure_deno,daemon=True).start()
 
 def deno_version():
     try: return cmd(['deno','--version'],timeout=10).splitlines()[0]
@@ -279,7 +313,7 @@ def health():
         av_version=av.__version__
     except Exception:
         av_version=None
-    return {'ok':True,'service':'clipbounty-api','version':'2.1.3','yt_dlp':ytdlp_version,'av':av_version,'deno':deno_path() is not None,'deno_version':deno_version(),'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
+    return {'ok':True,'service':'clipbounty-api','version':'2.1.3','yt_dlp':ytdlp_version,'av':av_version,'deno':deno_path() is not None,'deno_path':deno_path(),'build':os.getenv('BUILD_MARKER'),'user':os.getenv('USER') or str(os.getuid()),'deno_version':deno_version(),'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
 
 @APP.post('/jobs',status_code=202)
 def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
