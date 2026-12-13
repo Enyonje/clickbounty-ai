@@ -11,7 +11,7 @@ from pydantic import BaseModel, HttpUrl, field_validator
 
 logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'))
 log=logging.getLogger('clipbounty')
-APP=FastAPI(title='ClipBounty Clipping API',version='2.1.2')
+APP=FastAPI(title='ClipBounty Clipping API',version='2.1.3')
 DATA=Path(os.getenv('DATA_DIR','/data')); JOBS=DATA/'jobs'; JOBS.mkdir(parents=True,exist_ok=True)
 DB=DATA/'clipbounty.sqlite3'; API_KEY=os.getenv('CLIP_API_KEY','')
 PUBLIC_BASE_URL=os.getenv('PUBLIC_BASE_URL','').rstrip('/')
@@ -155,6 +155,57 @@ def make_ass(words,start,end,path,preset):
         lines.append(f'Dialogue: 0,{ass_time(st)},{ass_time(en)},Default,,0,0,0,,{text}')
     path.write_text(header+'\n'.join(lines),encoding='utf-8')
 
+def deno_path():
+    return shutil.which('deno')
+
+def ytdlp_base_args():
+    args=['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3','--extractor-retries','3']
+    # Tell yt-dlp explicitly which JS runtime to use (needed to solve YouTube's player challenges).
+    # Allow it to fetch the EJS challenge solver if the bundled yt-dlp-ejs package is missing/outdated.
+    if deno_path():
+        args.extend(['--js-runtimes','deno'])
+    args.extend(['--remote-components','ejs:github'])
+    cookie_file=os.getenv('YOUTUBE_COOKIES_FILE','').strip()
+    if cookie_file and Path(cookie_file).is_file():
+        args.extend(['--cookies',cookie_file])
+    proxy=os.getenv('YTDLP_PROXY','').strip()
+    if proxy: args.extend(['--proxy',proxy])
+    return args
+
+# Tried in order; different YouTube player clients succeed when others are blocked/changed.
+YT_CLIENT_ATTEMPTS=[None,'default,mweb','tv,web_safari','android_vr,web_embedded']
+
+def download_source(url,source):
+    last=None; is_youtube='youtu' in url.lower()
+    attempts=YT_CLIENT_ATTEMPTS if is_youtube else [None]
+    for clients in attempts:
+        args=ytdlp_base_args()
+        if clients: args.extend(['--extractor-args',f'youtube:player_client={clients}'])
+        args.extend(['-o',str(source),url])
+        try:
+            cmd(args,timeout=3600); return
+        except Exception as e:
+            last=e; low=str(e).lower()
+            # Auth/bot walls and permanent errors will not be fixed by switching clients.
+            if any(k in low for k in ('sign in to confirm','not a bot','private video','video unavailable','members-only','age-restricted','--max-filesize','larger than max')): break
+            log.warning('yt-dlp attempt failed (clients=%s): %s',clients,str(e)[-300:])
+    raise last
+
+def friendly_download_error(err):
+    detail=str(err); low=detail.lower()
+    tail=' | '.join([l.strip() for l in detail.strip().splitlines() if l.strip()][-2:])[:300]
+    if 'sign in to confirm' in low or 'not a bot' in low:
+        return RuntimeError('YouTube is blocking automated downloads from this server (bot check). Upload the video file directly, or configure a valid server-side YOUTUBE_COOKIES_FILE. Detail: '+tail)
+    if 'private video' in low or 'video unavailable' in low or 'members-only' in low:
+        return RuntimeError('This video is private, removed or members-only and cannot be downloaded. Detail: '+tail)
+    if 'larger than max' in low or 'max-filesize' in low:
+        return RuntimeError('The source video exceeds the configured file-size limit.')
+    if not deno_path():
+        return RuntimeError('YouTube extraction failed because no JavaScript runtime (Deno) is available on the server. Redeploy with the updated Dockerfile. Detail: '+tail)
+    if 'player response' in low or 'latest version' in low or 'n challenge' in low or 'requested format is not available' in low or 'signature' in low:
+        return RuntimeError('YouTube extraction failed even after retrying alternate clients. The server updates yt-dlp on every boot, so try restarting the service; if it persists YouTube is likely restricting this server IP (set YOUTUBE_COOKIES_FILE or YTDLP_PROXY) - or upload the video directly. Detail: '+tail)
+    return RuntimeError('Download failed: '+tail)
+
 def process_job(jid):
     job=get_job(jid); folder=JOBS/jid; folder.mkdir(parents=True,exist_ok=True)
     try:
@@ -165,20 +216,9 @@ def process_job(jid):
         else:
             source=folder/'source.mp4'
             try:
-                download_args=['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3','--extractor-retries','3']
-                cookie_file=os.getenv('YOUTUBE_COOKIES_FILE','').strip()
-                if cookie_file and Path(cookie_file).is_file():
-                    download_args.extend(['--cookies',cookie_file])
-                download_args.extend(['-o',str(source),job['url']])
-                cmd(download_args,timeout=3600)
+                download_source(job['url'],source)
             except Exception as download_error:
-                detail=str(download_error)
-                lower=detail.lower()
-                if 'sign in to confirm' in lower or 'not a bot' in lower:
-                    raise RuntimeError('YouTube is blocking automated downloads from the server. Upload the video file directly, or configure a valid server-side YOUTUBE_COOKIES_FILE. This is a YouTube access restriction, not a transcription error.') from download_error
-                if 'failed to extract any player response' in lower or 'confirm you are on the latest version' in lower:
-                    raise RuntimeError('YouTube extraction failed. Check /health for the installed yt-dlp version and Deno availability; this build requires yt-dlp 2026.12.06 plus a JavaScript runtime. If both are present and extraction still fails, YouTube may have changed its player or restricted this server. Use direct video upload as the reliable fallback.') from download_error
-                raise
+                raise friendly_download_error(download_error) from download_error
             if not source.exists():
                 found=list(folder.glob('source.*'))
                 if not found: raise RuntimeError('The source video could not be downloaded.')
@@ -223,6 +263,10 @@ def startup():
     if not API_KEY: log.error('CLIP_API_KEY is missing; authenticated endpoints disabled')
     init_db()
 
+def deno_version():
+    try: return cmd(['deno','--version'],timeout=10).splitlines()[0]
+    except Exception: return None
+
 @APP.get('/health')
 def health():
     try:
@@ -235,7 +279,7 @@ def health():
         av_version=av.__version__
     except Exception:
         av_version=None
-    return {'ok':True,'service':'clipbounty-api','version':'2.1.2','yt_dlp':ytdlp_version,'av':av_version,'deno':shutil.which('deno') is not None,'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
+    return {'ok':True,'service':'clipbounty-api','version':'2.1.3','yt_dlp':ytdlp_version,'av':av_version,'deno':deno_path() is not None,'deno_version':deno_version(),'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
 
 @APP.post('/jobs',status_code=202)
 def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
