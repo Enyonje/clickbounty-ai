@@ -11,7 +11,7 @@ from pydantic import BaseModel, HttpUrl, field_validator
 
 logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'))
 log=logging.getLogger('clipbounty')
-APP=FastAPI(title='ClipBounty Clipping API',version='2.1.3')
+APP=FastAPI(title='ClipBounty Clipping API',version='2.1.4')
 DATA=Path(os.getenv('DATA_DIR','/data')); JOBS=DATA/'jobs'; JOBS.mkdir(parents=True,exist_ok=True)
 DB=DATA/'clipbounty.sqlite3'; API_KEY=os.getenv('CLIP_API_KEY','')
 PUBLIC_BASE_URL=os.getenv('PUBLIC_BASE_URL','').rstrip('/')
@@ -199,7 +199,13 @@ def ytdlp_base_args():
     args.extend(['--remote-components','ejs:github'])
     cookie_file=os.getenv('YOUTUBE_COOKIES_FILE','').strip()
     if cookie_file and Path(cookie_file).is_file():
+        # Secret files are read-only but yt-dlp rewrites its cookie jar, so use a writable copy.
+        working=DATA/'yt-cookies.work.txt'
+        try: shutil.copyfile(cookie_file,working); working.chmod(0o600); cookie_file=str(working)
+        except OSError: log.exception('Could not copy cookies file; using original')
         args.extend(['--cookies',cookie_file])
+    elif cookie_file:
+        log.warning('YOUTUBE_COOKIES_FILE is set but %s does not exist',cookie_file)
     proxy=os.getenv('YTDLP_PROXY','').strip()
     if proxy: args.extend(['--proxy',proxy])
     return args
@@ -313,7 +319,7 @@ def health():
         av_version=av.__version__
     except Exception:
         av_version=None
-    return {'ok':True,'service':'clipbounty-api','version':'2.1.3','yt_dlp':ytdlp_version,'av':av_version,'deno':deno_path() is not None,'deno_path':deno_path(),'build':os.getenv('BUILD_MARKER'),'user':os.getenv('USER') or str(os.getuid()),'deno_version':deno_version(),'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
+    return {'ok':True,'service':'clipbounty-api','version':'2.1.4','yt_dlp':ytdlp_version,'av':av_version,'deno':deno_path() is not None,'deno_path':deno_path(),'build':os.getenv('BUILD_MARKER'),'user':os.getenv('USER') or str(os.getuid()),'deno_version':deno_version(),'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
 
 @APP.post('/jobs',status_code=202)
 def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
@@ -337,9 +343,14 @@ async def create_upload_job(
     if not customer_id or len(customer_id) > 200:
         raise HTTPException(400, 'Invalid customer_id')
     allowed = {'.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi', '.mpeg', '.mpg', '.flv', '.wmv', '.3gp', '.ts', '.mts'}
+    by_type = {'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/x-m4v': '.m4v', 'video/x-matroska': '.mkv', 'video/webm': '.webm',
+               'video/x-msvideo': '.avi', 'video/mpeg': '.mpg', 'video/x-flv': '.flv', 'video/x-ms-wmv': '.wmv', 'video/3gpp': '.3gp', 'video/mp2t': '.ts'}
+    # Don't trust (or require) the filename: browsers/proxies often send "blob" or no extension.
+    # The real check is the ffprobe content validation below.
     suffix = Path(video.filename or '').suffix.lower()
     if suffix not in allowed:
-        raise HTTPException(415, 'Unsupported video format. Accepted: MP4, MOV, M4V, MKV, WEBM, AVI, MPEG, MPG, FLV, WMV, 3GP, TS and MTS.')
+        suffix = by_type.get((video.content_type or '').split(';')[0].strip().lower(), '.mp4')
+    log.info('Upload request: filename=%r content_type=%r -> stored as %s', video.filename, video.content_type, suffix)
     jid = uuid.uuid4().hex
     folder = JOBS / jid
     folder.mkdir(parents=True, exist_ok=True)
@@ -358,11 +369,17 @@ async def create_upload_job(
                 out.write(chunk)
         if total == 0:
             raise HTTPException(400, 'The uploaded video is empty')
+        log.info('Upload received: name=%r content_type=%r bytes=%d',video.filename,video.content_type,total)
         # Validate the actual media container and require a video stream; do not trust the filename.
         try:
-            media = json.loads(cmd(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', str(target)], timeout=60))
+            media = json.loads(cmd(['ffprobe', '-v', 'error', '-probesize', '50M', '-analyzeduration', '50M', '-show_entries', 'stream=codec_type,codec_name:format=format_name,duration', '-of', 'json', str(target)], timeout=120))
+        except FileNotFoundError as exc:
+            log.error('ffprobe is not installed on the server')
+            raise HTTPException(500, 'Server error: ffprobe is not installed.') from exc
         except Exception as exc:
-            raise HTTPException(415, 'The uploaded file is not a readable video. Please upload a valid video file.') from exc
+            reason = ' '.join(str(exc).split())[-200:]
+            log.error('ffprobe rejected upload %r (%d bytes): %s', video.filename, total, reason)
+            raise HTTPException(415, f'The server received {total:,} bytes but could not read them as a video (it may be incomplete or corrupted during upload). Reason: {reason}') from exc
         if not any(stream.get('codec_type') == 'video' for stream in media.get('streams', [])):
             raise HTTPException(415, 'The uploaded file does not contain a video stream.')
     except Exception:
