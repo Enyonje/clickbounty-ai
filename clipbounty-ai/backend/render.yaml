@@ -33,5 +33,3 @@ services:
         value: "1"
       - key: JOB_TTL_HOURS
         value: "168"
-      - key: PRELOAD_WHISPER
-        value: "1"

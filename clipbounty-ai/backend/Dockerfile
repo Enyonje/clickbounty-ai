@@ -24,6 +24,6 @@ RUN chmod +x /app/start.sh \
     && chown -R appuser:appuser /app /data /opt/hf
 USER appuser
 ENV PATH="/home/appuser/.local/bin:${PATH}"
-ENV BUILD_MARKER=dockerfile-2.2.0
+ENV BUILD_MARKER=dockerfile-2.2.1
 EXPOSE 10000
 CMD ["/app/start.sh"]

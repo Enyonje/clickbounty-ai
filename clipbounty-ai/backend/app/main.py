@@ -9,7 +9,7 @@ v2.2 highlights
     no pointless re-compression of MP4s, background model preload.
 """
 from __future__ import annotations
-import os, re, io, uuid, json, wave, zipfile, secrets, subprocess, sqlite3, threading, time, logging, hashlib, math, shutil, bisect, asyncio, contextlib
+import os, gc, re, io, uuid, json, wave, zipfile, secrets, subprocess, sqlite3, threading, time, logging, hashlib, math, shutil, bisect, asyncio, contextlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
@@ -18,7 +18,7 @@ from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form, Resp
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, HttpUrl, field_validator
 
-VERSION = '2.2.0'
+VERSION = '2.2.1'
 logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'), format='%(levelname)s:%(name)s:%(message)s')
 log = logging.getLogger('clipbounty')
 # Hugging Face / httpx log a line per file on every model load; keep real problems, drop the noise.
@@ -75,16 +75,12 @@ WHISPER_DEVICE = os.getenv('WHISPER_DEVICE', 'cpu')
 WHISPER_COMPUTE = os.getenv('WHISPER_COMPUTE_TYPE', 'int8')
 WHISPER_BEAM = env_int('WHISPER_BEAM_SIZE', 1, 1, 10)          # 1 = greedy: ~2-3x faster than beam 5, near-identical for clipping
 WHISPER_LANGUAGE = os.getenv('WHISPER_LANGUAGE', '').strip() or None
-AUDIO_CHUNK_SECONDS = env_int('AUDIO_CHUNK_SECONDS', 600, 60)  # bounds peak RAM during transcription
 AUDIO_OVERLAP_SECONDS = 3
-PRELOAD_WHISPER = env_flag('PRELOAD_WHISPER', True)
 JOB_TTL_HOURS = env_int('JOB_TTL_HOURS', 168, 0)               # 0 = keep forever
 JOB_MAX_RESUMES = env_int('JOB_MAX_RESUMES', 2, 0)
 KEEP_SOURCE = env_flag('KEEP_SOURCE', False)
 FFMPEG_PRESET = os.getenv('FFMPEG_PRESET', 'veryfast')
 FFMPEG_CRF = str(env_int('FFMPEG_CRF', 22, 14, 35))
-OUT_W = max(360, env_int('CLIP_OUTPUT_WIDTH', 1080, 360, 1080)) // 2 * 2
-OUT_H = int(OUT_W * 16 / 9) // 2 * 2
 WORKER_NICE = env_int('WORKER_NICE', 10, 0, 19)
 PRESETS = {'podcast-split', 'bold-captions', 'clean-reaction'}
 HEAVY_MODEL_MIN_MB = 1400
@@ -108,19 +104,26 @@ def available_cpus():
     return max(1, n)
 
 
-def memory_limit_mb():
+def memory_info():
+    """(limit in MB, source). 'cgroup' = the container's real limit; 'meminfo' = whole-machine RAM (the
+    container limit could not be read, so the real limit may be much lower)."""
+    forced = os.getenv('MEMORY_LIMIT_MB', '').strip()
+    if forced.isdigit(): return int(forced), 'env'
     for p in ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
         try:
             v = Path(p).read_text().strip()
-            if v.isdigit() and int(v) < (1 << 50): return int(v) // (1024 * 1024)
+            if v.isdigit() and int(v) < (1 << 50): return int(v) // (1024 * 1024), 'cgroup'
         except Exception:
             pass
     try:
         for line in Path('/proc/meminfo').read_text().splitlines():
-            if line.startswith('MemTotal:'): return int(line.split()[1]) // 1024
+            if line.startswith('MemTotal:'): return int(line.split()[1]) // 1024, 'meminfo'
     except Exception:
         pass
-    return None
+    return None, 'unknown'
+
+
+def memory_limit_mb(): return memory_info()[0]
 
 
 def rss_mb():
@@ -131,6 +134,23 @@ def rss_mb():
 
 
 CPUS = available_cpus()
+MEM_MB, MEM_SOURCE = memory_info()
+# faster-whisper builds the whole mel spectrogram of each chunk in RAM: measured ~0.7 MB per second of audio
+# (+424 MB for 10 min, +100 MB for 2 min), on top of the model. Chunk size therefore follows available RAM.
+LOW_MEM = MEM_MB is not None and MEM_SOURCE != 'meminfo' and MEM_MB < HEAVY_MODEL_MIN_MB
+def _default_chunk():
+    if MEM_SOURCE in ('meminfo', 'unknown') or MEM_MB is None: return 120   # real limit unknown: be conservative
+    if MEM_MB < 800: return 60
+    if MEM_MB < HEAVY_MODEL_MIN_MB: return 90
+    if MEM_MB < 3000: return 240
+    return 600
+AUDIO_CHUNK_SECONDS = env_int('AUDIO_CHUNK_SECONDS', _default_chunk(), 30)
+# On small servers keep the model out of RAM while ffmpeg renders, and don't hold it idle.
+PRELOAD_WHISPER = env_flag('PRELOAD_WHISPER', not LOW_MEM)
+FREE_MODEL_AFTER_USE = env_flag('FREE_MODEL_AFTER_USE', LOW_MEM)
+# 1080x1920 x264 needs several hundred MB; 720x1280 is ~2x lighter and faster. Override with CLIP_OUTPUT_WIDTH.
+OUT_W = max(360, env_int('CLIP_OUTPUT_WIDTH', 720 if LOW_MEM else 1080, 360, 1080)) // 2 * 2
+OUT_H = int(OUT_W * 16 / 9) // 2 * 2
 WHISPER_THREADS = env_int('WHISPER_CPU_THREADS', (CPUS - 1) if CPUS >= 4 else CPUS, 1)
 RENDER_WORKERS = env_int('RENDER_CONCURRENCY', 2 if CPUS >= 4 else 1, 1, 4)
 FFMPEG_THREADS = env_int('FFMPEG_THREADS', max(1, CPUS // RENDER_WORKERS), 1)
@@ -192,8 +212,8 @@ def init_db():
             if resumes >= JOB_MAX_RESUMES:
                 # Interrupted again and again => almost certainly crashing the server (out of memory). Stop the loop.
                 p.update(status='failed', stage='failed', progress=1,
-                         error='The server restarted repeatedly while processing this video (most likely it ran out of memory). Try a shorter video, or upgrade the server size.')
-                log.error('Job %s abandoned after %d interrupted runs', r['job_id'], resumes)
+                         error=f'The server kept restarting while processing this video (last stage: {p.get("stage") or "unknown"}). This almost always means it ran out of memory: use a smaller WHISPER_MODEL, a shorter video, or a larger server plan.')
+                log.error('Job %s abandoned after %d interrupted runs (last stage: %s)', r['job_id'], resumes, p.get('stage'))
             else:
                 p.update(status='queued', stage='queued', progress=0, error=None, resumes=resumes + 1)
                 resume.append(r['job_id'])
@@ -284,8 +304,8 @@ MODEL_LOCK = threading.Lock()
 
 def pick_model():
     name = WHISPER_MODEL
-    mem = memory_limit_mb()
-    if mem and mem < HEAVY_MODEL_MIN_MB and not env_flag('WHISPER_ALLOW_LOW_MEMORY') and '/' not in name and not re.fullmatch(r'(tiny|base)(\.en)?', name):
+    mem = MEM_MB if LOW_MEM else None
+    if mem and not env_flag('WHISPER_ALLOW_LOW_MEMORY') and '/' not in name and not re.fullmatch(r'(tiny|base)(\.en)?', name):
         log.warning('WHISPER_MODEL=%s needs more than the %d MB available; using "base" instead (set WHISPER_ALLOW_LOW_MEMORY=1 to force)', name, mem)
         return 'base'
     return name
@@ -302,6 +322,14 @@ def whisper():
             MODEL_NAME = name
             log.info('Whisper model "%s" ready in %.1fs (threads=%d, rss=%sMB)', name, time.time() - t, WHISPER_THREADS, rss_mb())
     return MODEL
+
+
+def release_model():
+    global MODEL, MODEL_NAME
+    with MODEL_LOCK:
+        if MODEL is not None:
+            MODEL = None; MODEL_NAME = None; gc.collect()
+            log.info('Whisper model released to free RAM for rendering (rss=%sMB)', rss_mb())
 
 
 def wav_duration(path):
@@ -332,7 +360,9 @@ def transcribe(wav, on_progress=None):
             hi = min(total, offset + AUDIO_CHUNK_SECONDS + AUDIO_OVERLAP_SECONDS)
             keep_hi = offset + AUDIO_CHUNK_SECONDS if hi < total else float('inf')
             wf.setpos(int(lo * rate))
-            audio = np.frombuffer(wf.readframes(int((hi - lo) * rate)), dtype=np.int16).astype(np.float32) / 32768.0
+            audio = np.frombuffer(wf.readframes(int((hi - lo) * rate)), dtype=np.int16).astype(np.float32)
+            audio *= 1.0 / 32768.0  # in place: no second float32 copy
+            log.info('transcribing %.0f-%.0fs of %.0fs (rss=%sMB)', lo, hi, total, rss_mb())
             segments, info = model.transcribe(
                 audio, language=lang, word_timestamps=True, vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
                 beam_size=WHISPER_BEAM, best_of=1, temperature=[0.0, 0.4], condition_on_previous_text=False)
@@ -344,7 +374,8 @@ def transcribe(wav, on_progress=None):
                     if text and offset <= start < keep_hi:
                         words.append({'start': start, 'end': lo + float(w.end), 'text': text})
                 if on_progress: on_progress(min(1.0, (lo + float(seg.end)) / total))
-            del audio
+            del audio, segments
+            gc.collect()
             offset += AUDIO_CHUNK_SECONDS
     words.sort(key=lambda w: w['start'])
     if not words: raise RuntimeError('No clear speech was detected. Try a video with spoken audio.')
@@ -669,6 +700,7 @@ def process_job(jid):
             if p - last['p'] >= .01: last['p'] = p; update(job, progress=p)
         words = transcribe(wav, on_progress)
         wav.unlink(missing_ok=True)
+        if FREE_MODEL_AFTER_USE: release_model()
         update(job, stage='finding_moments', progress=.28)
         starts = [w['start'] for w in words]
         segments = choose_segments(words, duration, CLIP_COUNT)
@@ -749,8 +781,8 @@ def background_boot():
 @contextlib.asynccontextmanager
 async def lifespan(app):
     if not API_KEY: log.error('CLIP_API_KEY is missing; authenticated endpoints disabled')
-    log.info('ClipBounty %s | cpus=%d mem=%sMB model=%s render_workers=%d out=%dx%d data=%s persistent=%s',
-             VERSION, CPUS, memory_limit_mb(), WHISPER_MODEL, RENDER_WORKERS, OUT_W, OUT_H, DATA, PERSISTENT)
+    log.info('ClipBounty %s | cpus=%d mem=%sMB(%s) low_mem=%s model=%s chunk=%ds render_workers=%d out=%dx%d data=%s persistent=%s',
+             VERSION, CPUS, MEM_MB, MEM_SOURCE, LOW_MEM, WHISPER_MODEL, AUDIO_CHUNK_SECONDS, RENDER_WORKERS, OUT_W, OUT_H, DATA, PERSISTENT)
     if not PERSISTENT:
         log.warning('DATA_DIR=%s is not a mounted persistent disk: jobs, clips and the model cache are LOST on every restart/deploy', DATA)
     init_db()
@@ -769,7 +801,7 @@ def health():
             'build': os.getenv('BUILD_MARKER'), 'user': os.getenv('USER') or str(os.getuid()),
             'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None, 'configured': bool(API_KEY),
             'whisper_model': WHISPER_MODEL, 'whisper_model_in_use': MODEL_NAME, 'whisper_ready': MODEL is not None,
-            'cpus': CPUS, 'memory_limit_mb': mem, 'rss_mb': rss_mb(), 'active_jobs': len(ACTIVE),
+            'cpus': CPUS, 'memory_limit_mb': mem, 'memory_source': MEM_SOURCE, 'low_memory_mode': LOW_MEM, 'audio_chunk_seconds': AUDIO_CHUNK_SECONDS, 'output': f'{OUT_W}x{OUT_H}', 'rss_mb': rss_mb(), 'active_jobs': len(ACTIVE),
             'persistent_storage': PERSISTENT, 'data_dir': str(DATA)}
 
 
