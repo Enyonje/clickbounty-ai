@@ -1,378 +1,818 @@
-"""ClipBounty production clipping API. API contract matches Whop's backend.server.ts."""
+"""ClipBounty production clipping API. API contract matches Whop's backend.server.ts.
+
+v2.2 highlights
+  * Memory-bounded transcription (audio is extracted once and transcribed in chunks).
+  * The API stays responsive while a job runs (worker threads run at lower priority,
+    nothing blocking runs on the event loop, /health is O(1)).
+  * Crash-loop protection: a job that keeps killing the server is failed, not retried forever.
+  * Faster: greedy decoding, bisect-based clip scoring, parallel rendering when CPUs allow,
+    no pointless re-compression of MP4s, background model preload.
+"""
 from __future__ import annotations
-import os, re, uuid, json, zipfile, secrets, subprocess, sqlite3, threading, time, logging, hashlib, math, shutil
+import os, re, io, uuid, json, wave, zipfile, secrets, subprocess, sqlite3, threading, time, logging, hashlib, math, shutil, bisect, asyncio, contextlib
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
-from concurrent.futures import ThreadPoolExecutor
-from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, HttpUrl, field_validator
 
-logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'))
-log=logging.getLogger('clipbounty')
-APP=FastAPI(title='ClipBounty Clipping API',version='2.1.4')
-DATA=Path(os.getenv('DATA_DIR','/data')); JOBS=DATA/'jobs'; JOBS.mkdir(parents=True,exist_ok=True)
-DB=DATA/'clipbounty.sqlite3'; API_KEY=os.getenv('CLIP_API_KEY','')
-PUBLIC_BASE_URL=os.getenv('PUBLIC_BASE_URL','').rstrip('/')
-MAX_SOURCE_SECONDS=int(os.getenv('MAX_SOURCE_SECONDS','7200')); MAX_SOURCE_BYTES=int(os.getenv('MAX_SOURCE_BYTES',str(3*1024**3))); MAX_UPLOAD_BYTES=int(os.getenv('MAX_UPLOAD_BYTES',str(500*1024**2)))
-CLIP_COUNT=max(5,min(10,int(os.getenv('CLIP_COUNT','10')))); MIN_CLIP=int(os.getenv('MIN_CLIP_SECONDS','30')); MAX_CLIP=int(os.getenv('MAX_CLIP_SECONDS','55'))
-WHISPER_MODEL=os.getenv('WHISPER_MODEL','small'); WHISPER_DEVICE=os.getenv('WHISPER_DEVICE','cpu'); WHISPER_COMPUTE=os.getenv('WHISPER_COMPUTE_TYPE','int8')
-POOL=ThreadPoolExecutor(max_workers=max(1,int(os.getenv('WORKER_CONCURRENCY','1')))); MODEL=None; MODEL_LOCK=threading.Lock()
-PRESETS={'podcast-split','bold-captions','clean-reaction'}
+VERSION = '2.2.0'
+logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'), format='%(levelname)s:%(name)s:%(message)s')
+log = logging.getLogger('clipbounty')
+# Hugging Face / httpx log a line per file on every model load; keep real problems, drop the noise.
+for _noisy in ('httpx', 'httpx2', 'httpcore', 'huggingface_hub', 'urllib3', 'filelock'):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+
+# --------------------------------------------------------------------------- config
+def env_int(name, default, lo=None, hi=None):
+    try:
+        v = int(float(os.getenv(name, '') or default))
+    except ValueError:
+        v = int(default)
+    if lo is not None: v = max(lo, v)
+    if hi is not None: v = min(hi, v)
+    return v
+
+
+def env_flag(name, default=False):
+    v = os.getenv(name)
+    return default if v is None or v == '' else v.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _prepare_data_dir():
+    wanted = Path(os.getenv('DATA_DIR', '/data'))
+    try:
+        (wanted / 'jobs').mkdir(parents=True, exist_ok=True)
+        return wanted
+    except OSError as exc:
+        fallback = Path('/tmp/clipbounty-data')
+        (fallback / 'jobs').mkdir(parents=True, exist_ok=True)
+        print(f'WARNING: cannot use DATA_DIR={wanted} ({exc}); falling back to {fallback} (NOT persistent)', flush=True)
+        return fallback
+
+
+DATA = _prepare_data_dir()
+JOBS = DATA / 'jobs'
+DB = DATA / 'clipbounty.sqlite3'
+# Keep the Whisper model cache next to the data so it survives restarts when a disk is attached.
+os.environ.setdefault('HF_HOME', str(DATA / 'hf'))
+os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
+os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+
+API_KEY = os.getenv('CLIP_API_KEY', '')
+PUBLIC_BASE_URL = os.getenv('PUBLIC_BASE_URL', '').rstrip('/')
+MAX_SOURCE_SECONDS = env_int('MAX_SOURCE_SECONDS', 7200, 60)
+MAX_SOURCE_BYTES = env_int('MAX_SOURCE_BYTES', 3 * 1024 ** 3, 1024 ** 2)
+MAX_UPLOAD_BYTES = env_int('MAX_UPLOAD_BYTES', 500 * 1024 ** 2, 1024 ** 2)
+CLIP_COUNT = env_int('CLIP_COUNT', 10, 5, 10)
+MIN_CLIP = env_int('MIN_CLIP_SECONDS', 30, 5)
+MAX_CLIP = max(MIN_CLIP, env_int('MAX_CLIP_SECONDS', 55, 5))
+WHISPER_MODEL = os.getenv('WHISPER_MODEL', 'small')
+WHISPER_DEVICE = os.getenv('WHISPER_DEVICE', 'cpu')
+WHISPER_COMPUTE = os.getenv('WHISPER_COMPUTE_TYPE', 'int8')
+WHISPER_BEAM = env_int('WHISPER_BEAM_SIZE', 1, 1, 10)          # 1 = greedy: ~2-3x faster than beam 5, near-identical for clipping
+WHISPER_LANGUAGE = os.getenv('WHISPER_LANGUAGE', '').strip() or None
+AUDIO_CHUNK_SECONDS = env_int('AUDIO_CHUNK_SECONDS', 600, 60)  # bounds peak RAM during transcription
+AUDIO_OVERLAP_SECONDS = 3
+PRELOAD_WHISPER = env_flag('PRELOAD_WHISPER', True)
+JOB_TTL_HOURS = env_int('JOB_TTL_HOURS', 168, 0)               # 0 = keep forever
+JOB_MAX_RESUMES = env_int('JOB_MAX_RESUMES', 2, 0)
+KEEP_SOURCE = env_flag('KEEP_SOURCE', False)
+FFMPEG_PRESET = os.getenv('FFMPEG_PRESET', 'veryfast')
+FFMPEG_CRF = str(env_int('FFMPEG_CRF', 22, 14, 35))
+OUT_W = max(360, env_int('CLIP_OUTPUT_WIDTH', 1080, 360, 1080)) // 2 * 2
+OUT_H = int(OUT_W * 16 / 9) // 2 * 2
+WORKER_NICE = env_int('WORKER_NICE', 10, 0, 19)
+PRESETS = {'podcast-split', 'bold-captions', 'clean-reaction'}
+HEAVY_MODEL_MIN_MB = 1400
+
+
+def available_cpus():
+    try:
+        n = len(os.sched_getaffinity(0))
+    except Exception:
+        n = os.cpu_count() or 1
+    try:  # cgroup v2 CPU quota (e.g. "50000 100000" = half a CPU)
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        if quota != 'max': n = min(n, max(1, math.ceil(int(quota) / int(period))))
+    except Exception:
+        try:  # cgroup v1
+            q = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_quota_us').read_text())
+            p = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_period_us').read_text())
+            if q > 0: n = min(n, max(1, math.ceil(q / p)))
+        except Exception:
+            pass
+    return max(1, n)
+
+
+def memory_limit_mb():
+    for p in ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+        try:
+            v = Path(p).read_text().strip()
+            if v.isdigit() and int(v) < (1 << 50): return int(v) // (1024 * 1024)
+        except Exception:
+            pass
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            if line.startswith('MemTotal:'): return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return None
+
+
+def rss_mb():
+    try:
+        return int(Path('/proc/self/statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE') // (1024 * 1024)
+    except Exception:
+        return -1
+
+
+CPUS = available_cpus()
+WHISPER_THREADS = env_int('WHISPER_CPU_THREADS', (CPUS - 1) if CPUS >= 4 else CPUS, 1)
+RENDER_WORKERS = env_int('RENDER_CONCURRENCY', 2 if CPUS >= 4 else 1, 1, 4)
+FFMPEG_THREADS = env_int('FFMPEG_THREADS', max(1, CPUS // RENDER_WORKERS), 1)
+POOL = ThreadPoolExecutor(max_workers=env_int('WORKER_CONCURRENCY', 1, 1, 4))
+PERSISTENT = os.path.ismount(str(DATA)) or env_flag('DATA_PERSISTENT', False)
+JOB_LOCK = threading.RLock()
+ACTIVE: set[str] = set()
+
 
 class CreateJob(BaseModel):
     url: HttpUrl
     preset: str
     customer_id: str
+
     @field_validator('preset')
     @classmethod
-    def valid_preset(cls,v):
+    def valid_preset(cls, v):
         if v not in PRESETS: raise ValueError('Unsupported preset')
         return v
+
     @field_validator('customer_id')
     @classmethod
-    def valid_customer(cls,v):
-        if not v or len(v)>200: raise ValueError('Invalid customer_id')
+    def valid_customer(cls, v):
+        if not v or len(v) > 200: raise ValueError('Invalid customer_id')
         return v
 
+
+# --------------------------------------------------------------------------- helpers / db
 def now(): return datetime.now(timezone.utc).isoformat()
+
+
+@contextlib.contextmanager
 def db():
-    c=sqlite3.connect(DB,timeout=30); c.row_factory=sqlite3.Row; c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA busy_timeout=30000'); return c
+    """Short-lived connection that is always committed/rolled back AND closed (the stdlib
+    context manager only commits, which leaked a connection per request)."""
+    c = sqlite3.connect(DB, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute('PRAGMA busy_timeout=30000')
+    c.execute('PRAGMA synchronous=NORMAL')
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
 
 def init_db():
     with db() as c:
+        c.execute('PRAGMA journal_mode=WAL')
         c.execute('CREATE TABLE IF NOT EXISTS jobs(job_id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)')
-        # Recover jobs interrupted by a deploy/restart; the worker will resume them.
-        rows=c.execute("SELECT job_id,payload FROM jobs WHERE json_extract(payload,'$.status') IN ('queued','processing')").fetchall()
+        rows = c.execute("SELECT job_id,payload FROM jobs WHERE json_extract(payload,'$.status') IN ('queued','processing')").fetchall()
+        resume = []
         for r in rows:
-            p=json.loads(r['payload']); p.update(status='queued',stage='queued',progress=0,error=None); c.execute('UPDATE jobs SET payload=?,updated_at=? WHERE job_id=?',(json.dumps(p),now(),r['job_id']))
-            POOL.submit(process_job,r['job_id'])
+            p = json.loads(r['payload'])
+            resumes = int(p.get('resumes', 0))
+            if resumes >= JOB_MAX_RESUMES:
+                # Interrupted again and again => almost certainly crashing the server (out of memory). Stop the loop.
+                p.update(status='failed', stage='failed', progress=1,
+                         error='The server restarted repeatedly while processing this video (most likely it ran out of memory). Try a shorter video, or upgrade the server size.')
+                log.error('Job %s abandoned after %d interrupted runs', r['job_id'], resumes)
+            else:
+                p.update(status='queued', stage='queued', progress=0, error=None, resumes=resumes + 1)
+                resume.append(r['job_id'])
+            c.execute('UPDATE jobs SET payload=?,updated_at=? WHERE job_id=?', (json.dumps(p), now(), r['job_id']))
+    for jid in resume:
+        POOL.submit(process_job, jid)
+    if resume: log.warning('Resuming %d interrupted job(s)', len(resume))
+
+
+def purge_old_jobs():
+    if not JOB_TTL_HOURS: return
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=JOB_TTL_HOURS)).isoformat()
+    try:
+        with db() as c:
+            rows = c.execute("SELECT job_id FROM jobs WHERE updated_at<? AND json_extract(payload,'$.status') IN ('done','failed')", (cutoff,)).fetchall()
+            for r in rows:
+                shutil.rmtree(JOBS / r['job_id'], ignore_errors=True)
+                c.execute('DELETE FROM jobs WHERE job_id=?', (r['job_id'],))
+        if rows: log.info('Purged %d expired job(s)', len(rows))
+    except Exception:
+        log.exception('Job purge failed')
+
 
 def auth(value):
-    if not API_KEY: raise HTTPException(503,'CLIP_API_KEY is not configured')
-    scheme,_,token=(value or '').partition(' ')
-    if scheme.lower()!='bearer' or not secrets.compare_digest(token,API_KEY): raise HTTPException(401,'Invalid bearer token')
+    if not API_KEY: raise HTTPException(503, 'CLIP_API_KEY is not configured')
+    scheme, _, token = (value or '').partition(' ')
+    if scheme.lower() != 'bearer' or not secrets.compare_digest(token, API_KEY): raise HTTPException(401, 'Invalid bearer token')
+
+
+ALLOWED_HOSTS = ('youtube.com', 'youtu.be', 'twitch.tv', 'kick.com')
+
 
 def safe_source(url):
-    host=(urlparse(str(url)).hostname or '').lower().removeprefix('www.')
-    if host not in {'youtube.com','youtu.be','m.youtube.com','twitch.tv','kick.com'}: raise HTTPException(400,'Only YouTube, Twitch and Kick links are supported')
+    host = (urlparse(str(url)).hostname or '').lower()
+    if not any(host == d or host.endswith('.' + d) for d in ALLOWED_HOSTS):
+        raise HTTPException(400, 'Only YouTube, Twitch and Kick links are supported')
+
 
 def get_job(jid):
-    if not re.fullmatch(r'[a-f0-9]{32}',jid): raise HTTPException(404,'Job not found')
-    with db() as c: row=c.execute('SELECT payload FROM jobs WHERE job_id=?',(jid,)).fetchone()
-    if not row: raise HTTPException(404,'Job not found')
+    if not re.fullmatch(r'[a-f0-9]{32}', jid): raise HTTPException(404, 'Job not found')
+    with db() as c: row = c.execute('SELECT payload FROM jobs WHERE job_id=?', (jid,)).fetchone()
+    if not row: raise HTTPException(404, 'Job not found')
     return json.loads(row['payload'])
-def save(job):
-    job['updated_at']=now()
-    with db() as c: c.execute('UPDATE jobs SET payload=?,updated_at=? WHERE job_id=?',(json.dumps(job),job['updated_at'],job['job_id']))
-def absolute(path): return f"{PUBLIC_BASE_URL}{path}" if PUBLIC_BASE_URL else path
-def cmd(args,timeout=None):
-    p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=timeout)
+
+
+def update(job, **fields):
+    """Thread-safe: render workers share the job dict."""
+    with JOB_LOCK:
+        job.update(fields)
+        job['updated_at'] = now()
+        with db() as c:
+            c.execute('UPDATE jobs SET payload=?,updated_at=? WHERE job_id=?', (json.dumps(job), job['updated_at'], job['job_id']))
+    if 'stage' in fields: log.info('job %s stage=%s progress=%.2f rss=%sMB', job['job_id'][:8], fields['stage'], job.get('progress', 0), rss_mb())
+
+
+def insert_job(job):
+    with db() as c:
+        c.execute('INSERT INTO jobs VALUES(?,?,?,?,?)', (job['job_id'], job['customer_id'], json.dumps(job), job['created_at'], job['created_at']))
+
+
+def absolute(path): return f'{PUBLIC_BASE_URL}{path}' if PUBLIC_BASE_URL else path
+
+
+def cmd(args, timeout=None):
+    try:
+        p = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'{Path(str(args[0])).name} timed out after {int(timeout or 0)}s') from exc
     if p.returncode: raise RuntimeError((p.stderr or p.stdout)[-2200:] or 'Media processing failed')
     return p.stdout
 
+
+def lower_priority():
+    """Run this thread (and any threads/processes it spawns) at lower CPU priority so the web
+    thread keeps answering status polls and health checks while a job saturates the CPU."""
+    if not WORKER_NICE: return
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), WORKER_NICE)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- whisper
+MODEL = None
+MODEL_NAME = None
+MODEL_LOCK = threading.Lock()
+
+
+def pick_model():
+    name = WHISPER_MODEL
+    mem = memory_limit_mb()
+    if mem and mem < HEAVY_MODEL_MIN_MB and not env_flag('WHISPER_ALLOW_LOW_MEMORY') and '/' not in name and not re.fullmatch(r'(tiny|base)(\.en)?', name):
+        log.warning('WHISPER_MODEL=%s needs more than the %d MB available; using "base" instead (set WHISPER_ALLOW_LOW_MEMORY=1 to force)', name, mem)
+        return 'base'
+    return name
+
+
 def whisper():
-    global MODEL
+    global MODEL, MODEL_NAME
     with MODEL_LOCK:
         if MODEL is None:
             from faster_whisper import WhisperModel
-            MODEL=WhisperModel(WHISPER_MODEL,device=WHISPER_DEVICE,compute_type=WHISPER_COMPUTE)
+            lower_priority()
+            name = pick_model(); t = time.time()
+            MODEL = WhisperModel(name, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE, cpu_threads=WHISPER_THREADS, num_workers=1)
+            MODEL_NAME = name
+            log.info('Whisper model "%s" ready in %.1fs (threads=%d, rss=%sMB)', name, time.time() - t, WHISPER_THREADS, rss_mb())
     return MODEL
 
-def transcribe(source):
-    model=whisper(); segments,info=model.transcribe(str(source),word_timestamps=True,vad_filter=True,beam_size=5)
-    result=[]
-    for seg in segments:
-        words=[]
-        for w in (seg.words or []):
-            text=(w.word or '').strip()
-            if text: words.append({'start':float(w.start),'end':float(w.end),'text':text})
-        if words: result.extend(words)
-    if not result: raise RuntimeError('No clear speech was detected. Try a video with spoken audio.')
-    return result
 
-def choose_segments(words,duration,count):
-    # Score complete transcript windows for hooks, specificity, emotional language and speech density.
-    candidates=[]; length=min(MAX_CLIP,max(MIN_CLIP,int(duration/max(count,1))))
-    length=max(MIN_CLIP,min(MAX_CLIP,length))
-    starts=[]; step=max(5.0,length/5); t=0.0
-    while t+length<=duration and len(starts)<1200: starts.append(t); t+=step
-    hooks={'why','how','secret','mistake','never','always','because','truth','best','worst','insane','imagine','actually','problem','money','fail','success','learn','important','stop','first'}
-    emotion={'love','hate','crazy','shocking','amazing','terrible','incredible','beautiful','wrong','right','dangerous','powerful','free'}
-    for start in starts:
-        end=start+length; ws=[w for w in words if w['start']>=start and w['start']<end]
-        if len(ws)<12: continue
-        text=' '.join(w['text'].lower().strip('.,!?;:"()') for w in ws)
-        tokens=re.findall(r"[a-z']+",text); density=len(tokens)/length
-        hook=sum(x in hooks for x in tokens); feeling=sum(x in emotion for x in tokens)
-        numeric=sum(bool(re.search(r'\d',x)) for x in tokens)
-        # Prefer a self-contained opening and a useful density; avoid silent/empty windows.
-        score=hook*2.8+feeling*2.2+numeric*1.2+min(density,3.2)*4
-        first=' '.join(tokens[:18]);
-        if re.search(r'\b(you|i|we|they|this|here|there|what|why|how)\b',first): score+=2
-        candidates.append((score,start,end))
-    chosen=[]
-    for score,start,end in sorted(candidates,reverse=True):
-        if all(abs(start-s)>=length*.78 for _,s,_ in chosen): chosen.append((score,start,end))
-        if len(chosen)>=count: break
-    if len(chosen)<min(5,count):
+def wav_duration(path):
+    with wave.open(str(path), 'rb') as wf: return wf.getnframes() / float(wf.getframerate())
+
+
+def extract_audio(source, wav):
+    """16 kHz mono PCM: tiny, decodes instantly, and lets us transcribe in bounded-memory chunks."""
+    try:
+        cmd(['ffmpeg', '-y', '-nostdin', '-v', 'error', '-i', str(source), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav)], timeout=3600)
+    except RuntimeError as exc:
+        low = str(exc).lower()
+        if 'matches no streams' in low or 'does not contain any stream' in low or 'stream map' in low:
+            raise RuntimeError('This video has no audio track, so there is nothing to transcribe.') from exc
+        raise
+
+
+def transcribe(wav, on_progress=None):
+    import numpy as np
+    model = whisper()
+    words = []
+    lang = WHISPER_LANGUAGE
+    with wave.open(str(wav), 'rb') as wf:
+        rate = wf.getframerate(); total = wf.getnframes() / float(rate)
+        offset = 0.0
+        while offset < total:
+            lo = max(0.0, offset - AUDIO_OVERLAP_SECONDS)
+            hi = min(total, offset + AUDIO_CHUNK_SECONDS + AUDIO_OVERLAP_SECONDS)
+            keep_hi = offset + AUDIO_CHUNK_SECONDS if hi < total else float('inf')
+            wf.setpos(int(lo * rate))
+            audio = np.frombuffer(wf.readframes(int((hi - lo) * rate)), dtype=np.int16).astype(np.float32) / 32768.0
+            segments, info = model.transcribe(
+                audio, language=lang, word_timestamps=True, vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
+                beam_size=WHISPER_BEAM, best_of=1, temperature=[0.0, 0.4], condition_on_previous_text=False)
+            if lang is None and getattr(info, 'language_probability', 0) >= 0.6: lang = info.language  # detect once, reuse
+            for seg in segments:
+                for w in (seg.words or []):
+                    text = (w.word or '').strip(); start = lo + float(w.start)
+                    # Only keep words that belong to this chunk's own span; overlap just gives context at the seams.
+                    if text and offset <= start < keep_hi:
+                        words.append({'start': start, 'end': lo + float(w.end), 'text': text})
+                if on_progress: on_progress(min(1.0, (lo + float(seg.end)) / total))
+            del audio
+            offset += AUDIO_CHUNK_SECONDS
+    words.sort(key=lambda w: w['start'])
+    if not words: raise RuntimeError('No clear speech was detected. Try a video with spoken audio.')
+    return words
+
+
+# --------------------------------------------------------------------------- clip selection
+HOOKS = {'why', 'how', 'secret', 'mistake', 'never', 'always', 'because', 'truth', 'best', 'worst', 'insane', 'imagine', 'actually', 'problem', 'money', 'fail', 'success', 'learn', 'important', 'stop', 'first'}
+EMOTION = {'love', 'hate', 'crazy', 'shocking', 'amazing', 'terrible', 'incredible', 'beautiful', 'wrong', 'right', 'dangerous', 'powerful', 'free'}
+OPENERS = re.compile(r'\b(you|i|we|they|this|here|there|what|why|how)\b')
+
+
+def words_between(words, starts, a, b):
+    return words[bisect.bisect_left(starts, a):bisect.bisect_left(starts, b)]
+
+
+def choose_segments(words, duration, count):
+    """Score transcript windows for hooks, specificity, emotional language and speech density.
+    Uses bisect instead of rescanning every word per window (was O(windows x words))."""
+    starts_t = [w['start'] for w in words]
+    length = min(MAX_CLIP, max(MIN_CLIP, int(duration / max(count, 1))))
+    length = max(MIN_CLIP, min(MAX_CLIP, length))
+    window_starts = []; step = max(5.0, length / 5); t = 0.0
+    while t + length <= duration and len(window_starts) < 1200:
+        window_starts.append(t); t += step
+    candidates = []
+    for start in window_starts:
+        end = start + length; ws = words_between(words, starts_t, start, end)
+        if len(ws) < 12: continue
+        tokens = re.findall(r"[a-z']+", ' '.join(w['text'].lower().strip('.,!?;:"()') for w in ws))
+        density = len(tokens) / length
+        hook = sum(x in HOOKS for x in tokens); feeling = sum(x in EMOTION for x in tokens)
+        numeric = sum(any(ch.isdigit() for ch in w['text']) for w in ws)
+        score = hook * 2.8 + feeling * 2.2 + numeric * 1.2 + min(density, 3.2) * 4
+        if OPENERS.search(' '.join(tokens[:18])): score += 2
+        candidates.append((score, start, end))
+    chosen = []
+    for score, start, end in sorted(candidates, reverse=True):
+        if all(abs(start - s) >= length * .78 for _, s, _ in chosen): chosen.append((score, start, end))
+        if len(chosen) >= count: break
+    if len(chosen) < min(5, count):
         for i in range(count):
-            s=max(0,(duration-length)*(i/max(count-1,1)))
-            if all(abs(s-x[1])>=length*.7 for x in chosen): chosen.append((0,s,s+length))
-            if len(chosen)>=count: break
-    return sorted(chosen[:count],key=lambda x:x[1])
+            s = max(0, (duration - length) * (i / max(count - 1, 1)))
+            if all(abs(s - x[1]) >= length * .7 for x in chosen): chosen.append((0, s, s + length))
+            if len(chosen) >= count: break
+    return sorted(chosen[:count], key=lambda x: x[1])
 
-def face_center(source,start,duration):
-    # Best-effort frontal-face tracking using OpenCV Haar cascade; safely falls back to center crop.
+
+# --------------------------------------------------------------------------- face tracking
+_CASCADE = None
+_CASCADE_LOCK = threading.Lock()
+
+
+def face_center(source, start, duration):
+    """Median horizontal face position over 3 sampled frames (0..1), or None -> centre crop.
+    Frames are downscaled to 640px before detection (~4x faster) and a single sampled frame
+    is no longer enough to decide the crop."""
+    global _CASCADE
     try:
         import cv2
-        cap=cv2.VideoCapture(str(source)); cap.set(cv2.CAP_PROP_POS_MSEC,(start+duration*.35)*1000); ok,frame=cap.read(); cap.release()
-        if not ok: return None
-        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-        cascade=cv2.CascadeClassifier(cv2.data.haarcascades+'haarcascade_frontalface_default.xml')
-        faces=cascade.detectMultiScale(gray,scaleFactor=1.1,minNeighbors=5,minSize=(40,40))
-        if len(faces):
-            x,y,w,h=max(faces,key=lambda f:f[2]*f[3]); return max(0,min(1,(x+w/2)/frame.shape[1]))
-    except Exception as e: log.warning('Face detection fallback: %s',e)
+        with _CASCADE_LOCK:
+            if _CASCADE is None:
+                cv2.setNumThreads(1)
+                xml = Path(cv2.data.haarcascades) / 'haarcascade_frontalface_default.xml'
+                cascade = cv2.CascadeClassifier(str(xml)) if xml.is_file() else None
+                # An empty classifier makes detectMultiScale abort the whole process (not catchable), so verify it loaded.
+                if cascade is None or cascade.empty():
+                    log.warning('Face model not available (%s); using centre crop for all clips', xml)
+                    _CASCADE = False
+                else:
+                    _CASCADE = cascade
+        if _CASCADE is False: return None
+        cap = cv2.VideoCapture(str(source)); xs = []
+        try:
+            for frac in (.2, .5, .8):
+                cap.set(cv2.CAP_PROP_POS_MSEC, (start + duration * frac) * 1000)
+                ok, frame = cap.read()
+                if not ok or frame is None: continue
+                scale = 640.0 / frame.shape[1] if frame.shape[1] > 640 else 1.0
+                if scale < 1: frame = cv2.resize(frame, None, fx=scale, fy=scale)
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                with _CASCADE_LOCK:
+                    faces, _, weights = _CASCADE.detectMultiScale3(gray, scaleFactor=1.1, minNeighbors=5, minSize=(max(24, int(40 * scale)),) * 2, outputRejectLevels=True)
+                if len(faces):
+                    # Pick the most CONFIDENT detection, not the biggest box: large boxes are often false positives.
+                    best = max(range(len(faces)), key=lambda i: float(weights[i]))
+                    x, y, w, h = faces[best]; xs.append((x + w / 2) / gray.shape[1])
+        finally:
+            cap.release()
+        if xs:
+            xs.sort(); return max(0.0, min(1.0, xs[len(xs) // 2]))
+    except Exception as e:
+        log.warning('Face detection fallback: %s', e)
     return None
 
+
+# --------------------------------------------------------------------------- captions
 def ass_time(seconds):
-    cs=max(0,int(round(seconds*100))); return f'{cs//360000}:{(cs//6000)%60:02d}:{(cs//100)%60:02d}.{cs%100:02d}'
-def esc_ass(s): return s.replace('\\','\\\\').replace('{','\\{').replace('}','\\}').replace('\n',' ')
-def make_ass(words,start,end,path,preset):
-    selected=[w for w in words if w['start']>=start and w['end']<=end]
-    # Short groups keep captions readable on mobile; karaoke tags animate each spoken word.
-    groups=[selected[i:i+5] for i in range(0,len(selected),5)]
-    style='Bold' if preset=='bold-captions' else 'Clean'
-    font='Arial'; size=68 if style=='Bold' else 54
-    header=f'''[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\nScaledBorderAndShadow: yes\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,{font},{size},&H00FFFFFF,&H0000D7FF,&H00000000,&H99000000,1,0,1,5,2,2,65,65,250,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'''
-    lines=[]
+    cs = max(0, int(round(seconds * 100))); return f'{cs // 360000}:{(cs // 6000) % 60:02d}:{(cs // 100) % 60:02d}.{cs % 100:02d}'
+
+
+def esc_ass(s): return s.replace('\\', '\\\\').replace('{', '\\{').replace('}', '\\}').replace('\n', ' ')
+
+
+def make_ass(words, starts, start, end, path, preset):
+    selected = [w for w in words_between(words, starts, start, end) if w['end'] <= end]
+    groups = [selected[i:i + 5] for i in range(0, len(selected), 5)]  # short groups read well on mobile
+    bold = preset == 'bold-captions'
+    size = 68 if bold else 54
+    header = '\n'.join([
+        '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1080', 'PlayResY: 1920', 'WrapStyle: 2', 'ScaledBorderAndShadow: yes',
+        '[V4+ Styles]',
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+        f'Style: Default,Arial,{size},&H00FFFFFF,&H0000D7FF,&H00000000,&H99000000,1,0,1,5,2,2,65,65,250,1',
+        '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text', ''])
+    lines = []
     for group in groups:
         if not group: continue
-        st=max(0,group[0]['start']-start); en=max(st+.2,group[-1]['end']-start)
-        text=' '.join('{\\k%d}%s'%(max(1,int((w['end']-w['start'])*100)),esc_ass(w['text'])) for w in group)
+        st = max(0, group[0]['start'] - start); en = max(st + .2, group[-1]['end'] - start)
+        text = ' '.join('{\\k%d}%s' % (max(1, int((w['end'] - w['start']) * 100)), esc_ass(w['text'])) for w in group)
         lines.append(f'Dialogue: 0,{ass_time(st)},{ass_time(en)},Default,,0,0,0,,{text}')
-    path.write_text(header+'\n'.join(lines),encoding='utf-8')
+    path.write_text(header + '\n'.join(lines), encoding='utf-8')
 
-DENO_LOCK=threading.Lock()
-DENO_EXTRA_DIRS=[DATA/'bin','/usr/local/bin','/usr/bin',str(Path.home()/'.deno'/'bin'),str(Path.home()/'.local'/'bin')]
+
+# --------------------------------------------------------------------------- deno / yt-dlp
+DENO_LOCK = threading.Lock()
+DENO_EXTRA_DIRS = [DATA / 'bin', '/usr/local/bin', '/usr/bin', str(Path.home() / '.deno' / 'bin'), str(Path.home() / '.local' / 'bin')]
+
 
 def deno_path():
-    found=shutil.which('deno')
+    found = shutil.which('deno')
     if found: return found
     for d in DENO_EXTRA_DIRS:
-        f=Path(d)/'deno'
+        f = Path(d) / 'deno'
         try:
-            if f.is_file() and os.access(f,os.X_OK):
-                os.environ['PATH']=f"{d}{os.pathsep}{os.environ.get('PATH','')}"  # let yt-dlp subprocesses find it
+            if f.is_file() and os.access(f, os.X_OK):
+                os.environ['PATH'] = f"{d}{os.pathsep}{os.environ.get('PATH', '')}"  # let yt-dlp subprocesses find it
                 return str(f)
-        except OSError: pass
+        except OSError:
+            pass
     return None
 
+
 def ensure_deno():
-    """Make sure a Deno binary is usable. If the image lacks it (stale/old Docker build, or Deno
-    installed in an unreadable /root), download it once into the persistent data dir."""
+    """Make sure a Deno binary is usable. If the image lacks it (stale Docker build, or Deno
+    installed in an unreadable /root), download it once into the data dir."""
     with DENO_LOCK:
         if deno_path(): return True
-        import platform, urllib.request, io
-        arch={'x86_64':'x86_64','amd64':'x86_64','aarch64':'aarch64','arm64':'aarch64'}.get(platform.machine().lower())
-        if not arch: log.error('Unsupported CPU for Deno auto-install: %s',platform.machine()); return False
-        url=f'https://github.com/denoland/deno/releases/latest/download/deno-{arch}-unknown-linux-gnu.zip'
+        import platform, urllib.request
+        arch = {'x86_64': 'x86_64', 'amd64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}.get(platform.machine().lower())
+        if not arch:
+            log.error('Unsupported CPU for Deno auto-install: %s', platform.machine()); return False
+        url = f'https://github.com/denoland/deno/releases/latest/download/deno-{arch}-unknown-linux-gnu.zip'
         try:
-            log.warning('Deno not found; downloading %s',url)
-            bindir=DATA/'bin'; bindir.mkdir(parents=True,exist_ok=True)
-            with urllib.request.urlopen(url,timeout=120) as r: blob=r.read()
-            with zipfile.ZipFile(io.BytesIO(blob)) as z: z.extract('deno',bindir)
-            (bindir/'deno').chmod(0o755)
-            ok=deno_path() is not None
-            log.info('Deno installed to %s: %s',bindir,ok); return ok
+            log.warning('Deno not found; downloading %s', url)
+            bindir = DATA / 'bin'; bindir.mkdir(parents=True, exist_ok=True)
+            with urllib.request.urlopen(url, timeout=120) as r: blob = r.read()
+            with zipfile.ZipFile(io.BytesIO(blob)) as z: z.extract('deno', bindir)
+            (bindir / 'deno').chmod(0o755)
+            ok = deno_path() is not None
+            log.info('Deno installed to %s: %s', bindir, ok); return ok
         except Exception:
             log.exception('Deno auto-install failed'); return False
 
+
 def ytdlp_base_args():
-    args=['yt-dlp','--no-playlist','--no-warnings','--max-filesize',str(MAX_SOURCE_BYTES),'-f','bv*[height<=1080]+ba/b[height<=1080]/b','--merge-output-format','mp4','--retries','3','--fragment-retries','3','--extractor-retries','3']
+    args = ['yt-dlp', '--no-playlist', '--no-warnings', '--no-progress', '--max-filesize', str(MAX_SOURCE_BYTES),
+            # Prefer H.264: far cheaper for ffmpeg to decode than AV1/VP9 on a small CPU. Height capped at 1080.
+            '-f', 'bv*[height<=1080]+ba/b[height<=1080]/b', '-S', 'vcodec:h264,res,acodec:m4a',
+            '--merge-output-format', 'mp4', '--retries', '3', '--fragment-retries', '3', '--extractor-retries', '3',
+            '--socket-timeout', '30', '--concurrent-fragments', '4']
     # Tell yt-dlp explicitly which JS runtime to use (needed to solve YouTube's player challenges).
-    # Allow it to fetch the EJS challenge solver if the bundled yt-dlp-ejs package is missing/outdated.
-    if deno_path():
-        args.extend(['--js-runtimes','deno'])
-    args.extend(['--remote-components','ejs:github'])
-    cookie_file=os.getenv('YOUTUBE_COOKIES_FILE','').strip()
+    if deno_path(): args.extend(['--js-runtimes', 'deno'])
+    args.extend(['--remote-components', 'ejs:github'])
+    cookie_file = os.getenv('YOUTUBE_COOKIES_FILE', '').strip()
     if cookie_file and Path(cookie_file).is_file():
         # Secret files are read-only but yt-dlp rewrites its cookie jar, so use a writable copy.
-        working=DATA/'yt-cookies.work.txt'
-        try: shutil.copyfile(cookie_file,working); working.chmod(0o600); cookie_file=str(working)
-        except OSError: log.exception('Could not copy cookies file; using original')
-        args.extend(['--cookies',cookie_file])
+        working = DATA / 'yt-cookies.work.txt'
+        try:
+            shutil.copyfile(cookie_file, working); working.chmod(0o600); cookie_file = str(working)
+        except OSError:
+            log.exception('Could not copy cookies file; using original')
+        args.extend(['--cookies', cookie_file])
     elif cookie_file:
-        log.warning('YOUTUBE_COOKIES_FILE is set but %s does not exist',cookie_file)
-    proxy=os.getenv('YTDLP_PROXY','').strip()
-    if proxy: args.extend(['--proxy',proxy])
+        log.warning('YOUTUBE_COOKIES_FILE is set but %s does not exist', cookie_file)
+    proxy = os.getenv('YTDLP_PROXY', '').strip()
+    if proxy: args.extend(['--proxy', proxy])
     return args
 
-# Tried in order; different YouTube player clients succeed when others are blocked/changed.
-YT_CLIENT_ATTEMPTS=[None,'default,mweb','tv,web_safari','android_vr,web_embedded']
 
-def download_source(url,source):
+# Tried in order; different YouTube player clients succeed when others are blocked/changed.
+YT_CLIENT_ATTEMPTS = [None, 'default,mweb', 'tv,web_safari', 'android_vr,web_embedded']
+PERMANENT_ERRORS = ('sign in to confirm', 'not a bot', 'private video', 'video unavailable', 'members-only', 'age-restricted', '--max-filesize', 'larger than max')
+
+
+def download_source(url, source):
     ensure_deno()
-    last=None; is_youtube='youtu' in url.lower()
-    attempts=YT_CLIENT_ATTEMPTS if is_youtube else [None]
+    last = None
+    attempts = YT_CLIENT_ATTEMPTS if 'youtu' in url.lower() else [None]
     for clients in attempts:
-        args=ytdlp_base_args()
-        if clients: args.extend(['--extractor-args',f'youtube:player_client={clients}'])
-        args.extend(['-o',str(source),url])
+        args = ytdlp_base_args()
+        if clients: args.extend(['--extractor-args', f'youtube:player_client={clients}'])
+        args.extend(['-o', str(source), url])
         try:
-            cmd(args,timeout=3600); return
+            cmd(args, timeout=3600); return
         except Exception as e:
-            last=e; low=str(e).lower()
-            # Auth/bot walls and permanent errors will not be fixed by switching clients.
-            if any(k in low for k in ('sign in to confirm','not a bot','private video','video unavailable','members-only','age-restricted','--max-filesize','larger than max')): break
-            log.warning('yt-dlp attempt failed (clients=%s): %s',clients,str(e)[-300:])
+            last = e
+            if any(k in str(e).lower() for k in PERMANENT_ERRORS): break  # switching clients won't fix these
+            log.warning('yt-dlp attempt failed (clients=%s): %s', clients, str(e)[-300:])
     raise last
 
+
 def friendly_download_error(err):
-    detail=str(err); low=detail.lower()
-    tail=' | '.join([l.strip() for l in detail.strip().splitlines() if l.strip()][-2:])[:300]
+    detail = str(err); low = detail.lower()
+    tail = ' | '.join([l.strip() for l in detail.strip().splitlines() if l.strip()][-2:])[:300]
     if 'sign in to confirm' in low or 'not a bot' in low:
-        return RuntimeError('YouTube is blocking automated downloads from this server (bot check). Upload the video file directly, or configure a valid server-side YOUTUBE_COOKIES_FILE. Detail: '+tail)
+        return RuntimeError('YouTube is blocking automated downloads from this server (bot check). Upload the video file directly, or configure a valid server-side YOUTUBE_COOKIES_FILE. Detail: ' + tail)
     if 'private video' in low or 'video unavailable' in low or 'members-only' in low:
-        return RuntimeError('This video is private, removed or members-only and cannot be downloaded. Detail: '+tail)
+        return RuntimeError('This video is private, removed or members-only and cannot be downloaded. Detail: ' + tail)
     if 'larger than max' in low or 'max-filesize' in low:
         return RuntimeError('The source video exceeds the configured file-size limit.')
     if not deno_path():
-        return RuntimeError('YouTube extraction failed because no JavaScript runtime (Deno) is available on the server. Redeploy with the updated Dockerfile. Detail: '+tail)
-    if 'player response' in low or 'latest version' in low or 'n challenge' in low or 'requested format is not available' in low or 'signature' in low:
-        return RuntimeError('YouTube extraction failed even after retrying alternate clients. The server updates yt-dlp on every boot, so try restarting the service; if it persists YouTube is likely restricting this server IP (set YOUTUBE_COOKIES_FILE or YTDLP_PROXY) - or upload the video directly. Detail: '+tail)
-    return RuntimeError('Download failed: '+tail)
+        return RuntimeError('YouTube extraction failed because no JavaScript runtime (Deno) is available on the server. Redeploy with the updated Dockerfile. Detail: ' + tail)
+    if any(k in low for k in ('player response', 'latest version', 'n challenge', 'requested format is not available', 'signature')):
+        return RuntimeError('YouTube extraction failed even after retrying alternate clients. The server updates yt-dlp on every boot, so try restarting the service; if it persists YouTube is likely restricting this server IP (set YOUTUBE_COOKIES_FILE or YTDLP_PROXY) - or upload the video directly. Detail: ' + tail)
+    return RuntimeError('Download failed: ' + tail)
+
+
+# --------------------------------------------------------------------------- the pipeline
+def probe_media(path):
+    out = json.loads(cmd(['ffprobe', '-v', 'error', '-show_entries', 'format=duration,size:stream=codec_type', '-of', 'json', str(path)], timeout=120))
+    fmt = out.get('format', {})
+
+    def num(x):
+        try:
+            v = float(x); return v if math.isfinite(v) and v > 0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    kinds = {s.get('codec_type') for s in out.get('streams', [])}
+    return num(fmt.get('duration')), int(num(fmt.get('size'))), 'audio' in kinds, 'video' in kinds
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1024 * 1024), b''): h.update(block)
+    return h.hexdigest()
+
+
+def render_clip(job, jid, folder, source, words, starts, index, score, start, end):
+    length = end - start; name = f'{jid[:8]}-{index + 1:02d}'
+    output = folder / f'{name}.mp4'; thumb = folder / f'{name}.jpg'; ass = folder / f'{name}.ass'
+    center = face_center(source, start, length)
+    # 9:16 crop follows the detected speaker's horizontal position where possible.
+    if center is None: crop = "crop='min(iw,ih*9/16)':ih:(iw-ow)/2:0"
+    else: crop = f"crop='min(iw,ih*9/16)':ih:'max(0,min(iw-ow,{center:.5f}*iw-ow/2))':0"
+    make_ass(words, starts, start, end, ass, job['preset'])
+    vf = f"{crop},scale={OUT_W}:{OUT_H},setsar=1,subtitles={str(ass).replace(chr(92), chr(92) * 2).replace(':', chr(92) + ':')}"
+    cmd(['ffmpeg', '-y', '-nostdin', '-nostats', '-v', 'error', '-ss', f'{start:.3f}', '-i', str(source), '-t', f'{length:.3f}',
+         '-map', '0:v:0', '-map', '0:a:0?', '-vf', vf,
+         '-c:v', 'libx264', '-preset', FFMPEG_PRESET, '-crf', FFMPEG_CRF, '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-threads', str(FFMPEG_THREADS),
+         '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-movflags', '+faststart', '-metadata', f'comment=ClipBounty {uuid.uuid4().hex}', str(output)], timeout=1800)
+    cmd(['ffmpeg', '-y', '-nostdin', '-nostats', '-v', 'error', '-ss', '1', '-i', str(output), '-frames:v', '1', '-vf', 'scale=540:-2', '-q:v', '4', str(thumb)], timeout=120)
+    ass.unlink(missing_ok=True)
+    return {'id': name, 'url': absolute(f'/media/{jid}/{output.name}'), 'thumbnail_url': absolute(f'/media/{jid}/{thumb.name}'), 'duration': round(length),
+            'score': max(50, min(99, round(60 + score * 1.1))), 'hash': sha256_file(output)[:16]}
+
+
+def cleanup_heavy_files(folder):
+    """Sources (up to GBs) and the audio extract are only needed while processing."""
+    for pattern in ('audio.wav', '*.ass'):
+        for p in folder.glob(pattern): p.unlink(missing_ok=True)
+    if not KEEP_SOURCE:
+        for pattern in ('source.*', 'uploaded-source.*'):
+            for p in folder.glob(pattern): p.unlink(missing_ok=True)
+
+
+def short_error(e):
+    msg = ' '.join(str(e).split()) or e.__class__.__name__
+    return msg if len(msg) <= 500 else '…' + msg[-480:]
+
 
 def process_job(jid):
-    job=get_job(jid); folder=JOBS/jid; folder.mkdir(parents=True,exist_ok=True)
     try:
-        job.update(status='processing',stage='downloading' if job.get('source_type')=='url' else 'validating_upload',progress=.03,error=None); save(job)
+        job = get_job(jid)
+    except HTTPException:
+        log.error('process_job: job %s not found', jid); return
+    folder = JOBS / jid; folder.mkdir(parents=True, exist_ok=True)
+    lower_priority(); ACTIVE.add(jid); t0 = time.time()
+    try:
+        update(job, status='processing', stage='downloading' if job.get('source_type') == 'url' else 'validating_upload', progress=.03, error=None)
         if job.get('source_type') == 'upload':
-            source=folder/job['source_filename']
+            source = folder / job['source_filename']
             if not source.is_file(): raise RuntimeError('Uploaded source file is missing. Please upload the video again.')
         else:
-            source=folder/'source.mp4'
+            source = folder / 'source.mp4'
             try:
-                download_source(job['url'],source)
+                download_source(job['url'], source)
             except Exception as download_error:
                 raise friendly_download_error(download_error) from download_error
             if not source.exists():
-                found=list(folder.glob('source.*'))
+                found = [p for p in folder.glob('source.*') if p.suffix != '.part']
                 if not found: raise RuntimeError('The source video could not be downloaded.')
-                source=found[0]
-        probe=json.loads(cmd(['ffprobe','-v','error','-show_entries','format=duration,size','-of','json',str(source)]))
-        duration=float(probe.get('format',{}).get('duration',0)); size=int(float(probe.get('format',{}).get('size',0)))
-        if size>MAX_SOURCE_BYTES: raise RuntimeError('Source video exceeds the configured file-size limit.')
-        if duration<MIN_CLIP+5: raise RuntimeError(f'Source video must be at least {MIN_CLIP+5} seconds long.')
-        if duration>MAX_SOURCE_SECONDS: raise RuntimeError(f'Source video exceeds the {MAX_SOURCE_SECONDS//60}-minute limit.')
-        job.update(stage='extracting_audio',progress=.10); save(job)
-        job.update(stage='transcribing',progress=.12); save(job)
-        words=transcribe(source); job.update(stage='finding_moments',progress=.28); save(job)
-        segments=choose_segments(words,duration,CLIP_COUNT)
-        if len(segments)<5: raise RuntimeError('Not enough speech was detected to create five usable clips.')
-        clips=[]
-        for i,(score,start,end) in enumerate(segments):
-            length=end-start; name=f'{jid[:8]}-{i+1:02d}'; output=folder/f'{name}.mp4'; thumb=folder/f'{name}.jpg'; ass=folder/f'{name}.ass'
-            job.update(stage='cropping',progress=.32+.55*i/len(segments)); save(job)
-            center=face_center(source,start,length)
-            # 9:16 crop follows detected speaker's horizontal position where possible.
-            if center is None: crop="crop='min(iw,ih*9/16)':ih:(iw-ow)/2:0"
-            else: crop=f"crop='min(iw,ih*9/16)':ih:'max(0,min(iw-ow,{center:.5f}*iw-ow/2))':0"
-            make_ass(words,start,end,ass,job['preset'])
-            vf=f"{crop},scale=1080:1920,setsar=1,subtitles={str(ass).replace(':','\\:')}"
-            cmd(['ffmpeg','-y','-ss',f'{start:.3f}','-i',str(source),'-t',f'{length:.3f}','-vf',vf,'-c:v','libx264','-preset',os.getenv('FFMPEG_PRESET','veryfast'),'-crf','22','-c:a','aac','-b:a','128k','-movflags','+faststart','-metadata',f'comment=ClipBounty {uuid.uuid4().hex}',str(output)],timeout=1800)
-            cmd(['ffmpeg','-y','-ss','1','-i',str(output),'-frames:v','1','-q:v','3',str(thumb)],timeout=120)
-            digest=hashlib.sha256(output.read_bytes()).hexdigest()
-            clips.append({'id':name,'url':absolute(f'/media/{jid}/{output.name}'),'thumbnail_url':absolute(f'/media/{jid}/{thumb.name}'),'duration':round(length),'score':max(50,min(99,round(60+score*1.1))),'hash':digest[:16]})
-            job.update(stage='captions' if i>=len(segments)//2 else 'cropping',progress=.32+.55*(i+1)/len(segments),clips=clips); save(job)
-        job.update(stage='variations',progress=.92); save(job)
-        archive=folder/'clips.zip'
-        with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
-            for c in clips: z.write(folder/(Path(urlparse(c['url']).path).name),arcname=f"{c['id']}.mp4")
-        job.update(status='done',stage='done',progress=1,clips=clips,download_url=f'/jobs/{jid}/download'); save(job)
-        log.info('Completed job %s (%d clips)',jid,len(clips))
+                source = found[0]
+        duration, size, has_audio, has_video = probe_media(source)
+        if not has_video: raise RuntimeError('This file does not contain a video stream.')
+        if not has_audio: raise RuntimeError('This video has no audio track, so there is nothing to transcribe.')
+        if size > MAX_SOURCE_BYTES: raise RuntimeError('Source video exceeds the configured file-size limit.')
+        if duration > MAX_SOURCE_SECONDS: raise RuntimeError(f'Source video exceeds the {MAX_SOURCE_SECONDS // 60}-minute limit.')
+
+        update(job, stage='extracting_audio', progress=.10)
+        wav = folder / 'audio.wav'; extract_audio(source, wav)
+        duration = duration or wav_duration(wav)
+        if duration < MIN_CLIP + 5: raise RuntimeError(f'Source video must be at least {MIN_CLIP + 5} seconds long.')
+        if duration > MAX_SOURCE_SECONDS: raise RuntimeError(f'Source video exceeds the {MAX_SOURCE_SECONDS // 60}-minute limit.')
+
+        update(job, stage='transcribing', progress=.12)
+        last = {'p': 0.12}
+
+        def on_progress(frac):  # real progress through the (slowest) transcription step, throttled to cut DB writes
+            p = round(.12 + .16 * frac, 3)
+            if p - last['p'] >= .01: last['p'] = p; update(job, progress=p)
+        words = transcribe(wav, on_progress)
+        wav.unlink(missing_ok=True)
+        update(job, stage='finding_moments', progress=.28)
+        starts = [w['start'] for w in words]
+        segments = choose_segments(words, duration, CLIP_COUNT)
+        if len(segments) < 5: raise RuntimeError('Not enough speech was detected to create five usable clips.')
+
+        done = {}; failures = []; total = len(segments)
+        update(job, stage='cropping', progress=.32)
+        with ThreadPoolExecutor(max_workers=RENDER_WORKERS) as ex:
+            futures = {ex.submit(render_clip, job, jid, folder, source, words, starts, i, sc, st, en): i for i, (sc, st, en) in enumerate(segments)}
+            for fut in as_completed(futures):
+                i = futures[fut]
+                try:
+                    done[i] = fut.result()
+                except Exception as exc:
+                    log.error('Clip %d of job %s failed: %s', i + 1, jid, short_error(exc)); failures.append(exc)
+                    continue
+                n = len(done)
+                update(job, stage='captions' if n >= total // 2 else 'cropping', progress=.32 + .58 * n / total, clips=[done[k] for k in sorted(done)])
+        clips = [done[k] for k in sorted(done)]
+        if len(clips) < min(5, total):
+            raise RuntimeError('Rendering failed: ' + short_error(failures[-1] if failures else 'no clips produced'))
+
+        update(job, stage='variations', progress=.93)
+        with zipfile.ZipFile(folder / 'clips.zip', 'w', zipfile.ZIP_STORED) as z:  # MP4 is already compressed; deflate only burned CPU
+            for c in clips: z.write(folder / f"{c['id']}.mp4", arcname=f"{c['id']}.mp4")
+        cleanup_heavy_files(folder)
+        update(job, status='done', stage='done', progress=1, clips=clips, download_url=f'/jobs/{jid}/download')
+        log.info('Completed job %s (%d clips) in %.0fs', jid, len(clips), time.time() - t0)
     except Exception as e:
-        log.exception('Job %s failed',jid)
-        job.update(status='failed',stage='failed',progress=1,error=str(e)[:500]); save(job)
+        log.exception('Job %s failed', jid)
+        try:
+            update(job, status='failed', stage='failed', progress=1, error=short_error(e))
+        except Exception:
+            log.exception('Could not record failure for job %s', jid)
+        cleanup_heavy_files(folder)
+    finally:
+        ACTIVE.discard(jid)
 
-@APP.on_event('startup')
-def startup():
+
+# --------------------------------------------------------------------------- health + lifecycle
+HEALTH_INFO = {'yt_dlp': None, 'av': None, 'deno_version': None}
+
+
+def refresh_versions():
+    """Computed in the background (never inside /health) so health checks stay instant."""
+    try:
+        HEALTH_INFO['yt_dlp'] = cmd(['yt-dlp', '--version'], timeout=60).strip()
+    except Exception:
+        HEALTH_INFO['yt_dlp'] = None
+    try:
+        import av
+        HEALTH_INFO['av'] = av.__version__
+    except Exception:
+        pass
+    try:
+        HEALTH_INFO['deno_version'] = cmd(['deno', '--version'], timeout=20).splitlines()[0]
+    except Exception:
+        HEALTH_INFO['deno_version'] = None
+
+
+def background_boot():
+    lower_priority()
+    try:
+        ensure_deno()
+    except Exception:
+        log.exception('ensure_deno failed')
+    refresh_versions()
+    if PRELOAD_WHISPER:
+        try:
+            whisper()  # download/load now, not in the middle of the first customer's job
+        except Exception:
+            log.exception('Whisper preload failed (it will be retried when the first job runs)')
+    while True:
+        purge_old_jobs()
+        time.sleep(3600)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
     if not API_KEY: log.error('CLIP_API_KEY is missing; authenticated endpoints disabled')
+    log.info('ClipBounty %s | cpus=%d mem=%sMB model=%s render_workers=%d out=%dx%d data=%s persistent=%s',
+             VERSION, CPUS, memory_limit_mb(), WHISPER_MODEL, RENDER_WORKERS, OUT_W, OUT_H, DATA, PERSISTENT)
+    if not PERSISTENT:
+        log.warning('DATA_DIR=%s is not a mounted persistent disk: jobs, clips and the model cache are LOST on every restart/deploy', DATA)
     init_db()
-    threading.Thread(target=ensure_deno,daemon=True).start()
+    threading.Thread(target=background_boot, daemon=True, name='boot').start()
+    yield
 
-def deno_version():
-    try: return cmd(['deno','--version'],timeout=10).splitlines()[0]
-    except Exception: return None
+
+APP = FastAPI(title='ClipBounty Clipping API', version=VERSION, lifespan=lifespan)
+
 
 @APP.get('/health')
 def health():
-    try:
-        import yt_dlp
-        ytdlp_version=yt_dlp.version.__version__
-    except Exception:
-        ytdlp_version=None
-    try:
-        import av
-        av_version=av.__version__
-    except Exception:
-        av_version=None
-    return {'ok':True,'service':'clipbounty-api','version':'2.1.4','yt_dlp':ytdlp_version,'av':av_version,'deno':deno_path() is not None,'deno_path':deno_path(),'build':os.getenv('BUILD_MARKER'),'user':os.getenv('USER') or str(os.getuid()),'deno_version':deno_version(),'ffmpeg':shutil.which('ffmpeg') is not None,'ffprobe':shutil.which('ffprobe') is not None,'configured':bool(API_KEY)}
+    mem = memory_limit_mb()
+    return {'ok': True, 'service': 'clipbounty-api', 'version': VERSION, 'yt_dlp': HEALTH_INFO['yt_dlp'], 'av': HEALTH_INFO['av'],
+            'deno': deno_path() is not None, 'deno_path': deno_path(), 'deno_version': HEALTH_INFO['deno_version'],
+            'build': os.getenv('BUILD_MARKER'), 'user': os.getenv('USER') or str(os.getuid()),
+            'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None, 'configured': bool(API_KEY),
+            'whisper_model': WHISPER_MODEL, 'whisper_model_in_use': MODEL_NAME, 'whisper_ready': MODEL is not None,
+            'cpus': CPUS, 'memory_limit_mb': mem, 'rss_mb': rss_mb(), 'active_jobs': len(ACTIVE),
+            'persistent_storage': PERSISTENT, 'data_dir': str(DATA)}
 
-@APP.post('/jobs',status_code=202)
-def create_job(body:CreateJob,authorization:str|None=Header(default=None)):
-    auth(authorization); safe_source(body.url); jid=uuid.uuid4().hex
-    job={'job_id':jid,'customer_id':body.customer_id,'url':str(body.url),'source_type':'url','preset':body.preset,'status':'queued','stage':'queued','progress':0,'error':None,'clips':[],'created_at':now()}
-    with db() as c: c.execute('INSERT INTO jobs VALUES(?,?,?,?,?)',(jid,body.customer_id,json.dumps(job),job['created_at'],job['created_at']))
-    POOL.submit(process_job,jid)
-    return {'job_id':jid}
 
-@APP.post('/jobs/upload',status_code=202)
-async def create_upload_job(
-    video: UploadFile = File(...),
-    preset: str = Form(...),
-    customer_id: str = Form(...),
-    authorization: str | None = Header(default=None),
-):
+@APP.post('/jobs', status_code=202)
+def create_job(body: CreateJob, authorization: str | None = Header(default=None)):
+    auth(authorization); safe_source(body.url); jid = uuid.uuid4().hex
+    job = {'job_id': jid, 'customer_id': body.customer_id, 'url': str(body.url), 'source_type': 'url', 'preset': body.preset, 'status': 'queued',
+           'stage': 'queued', 'progress': 0, 'error': None, 'clips': [], 'created_at': now()}
+    insert_job(job)
+    POOL.submit(process_job, jid)
+    return {'job_id': jid}
+
+
+UPLOAD_TYPES = {'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/x-m4v': '.m4v', 'video/x-matroska': '.mkv', 'video/webm': '.webm',
+                'video/x-msvideo': '.avi', 'video/mpeg': '.mpg', 'video/x-flv': '.flv', 'video/x-ms-wmv': '.wmv', 'video/3gpp': '.3gp', 'video/mp2t': '.ts'}
+UPLOAD_EXTS = {'.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi', '.mpeg', '.mpg', '.flv', '.wmv', '.3gp', '.ts', '.mts'}
+
+
+@APP.post('/jobs/upload', status_code=202)
+async def create_upload_job(video: UploadFile = File(...), preset: str = Form(...), customer_id: str = Form(...), authorization: str | None = Header(default=None)):
     """Create a clipping job from a customer-supplied video file (no source-site downloader)."""
     auth(authorization)
-    if preset not in PRESETS:
-        raise HTTPException(400, 'Unsupported preset')
-    if not customer_id or len(customer_id) > 200:
-        raise HTTPException(400, 'Invalid customer_id')
-    allowed = {'.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi', '.mpeg', '.mpg', '.flv', '.wmv', '.3gp', '.ts', '.mts'}
-    by_type = {'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/x-m4v': '.m4v', 'video/x-matroska': '.mkv', 'video/webm': '.webm',
-               'video/x-msvideo': '.avi', 'video/mpeg': '.mpg', 'video/x-flv': '.flv', 'video/x-ms-wmv': '.wmv', 'video/3gpp': '.3gp', 'video/mp2t': '.ts'}
+    if preset not in PRESETS: raise HTTPException(400, 'Unsupported preset')
+    if not customer_id or len(customer_id) > 200: raise HTTPException(400, 'Invalid customer_id')
     # Don't trust (or require) the filename: browsers/proxies often send "blob" or no extension.
     # The real check is the ffprobe content validation below.
     suffix = Path(video.filename or '').suffix.lower()
-    if suffix not in allowed:
-        suffix = by_type.get((video.content_type or '').split(';')[0].strip().lower(), '.mp4')
+    if suffix not in UPLOAD_EXTS: suffix = UPLOAD_TYPES.get((video.content_type or '').split(';')[0].strip().lower(), '.mp4')
     log.info('Upload request: filename=%r content_type=%r -> stored as %s', video.filename, video.content_type, suffix)
-    jid = uuid.uuid4().hex
-    folder = JOBS / jid
-    folder.mkdir(parents=True, exist_ok=True)
-    filename = 'uploaded-source' + suffix
-    target = folder / filename
-    total = 0
+    jid = uuid.uuid4().hex; folder = JOBS / jid; folder.mkdir(parents=True, exist_ok=True)
+    filename = 'uploaded-source' + suffix; target = folder / filename; total = 0
     try:
         with target.open('wb') as out:
             while True:
                 chunk = await video.read(1024 * 1024)
-                if not chunk:
-                    break
+                if not chunk: break
                 total += len(chunk)
-                if total > MAX_UPLOAD_BYTES:
-                    raise HTTPException(413, f'Video exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit')
-                out.write(chunk)
-        if total == 0:
-            raise HTTPException(400, 'The uploaded video is empty')
-        log.info('Upload received: name=%r content_type=%r bytes=%d',video.filename,video.content_type,total)
-        # Validate the actual media container and require a video stream; do not trust the filename.
-        try:
-            media = json.loads(cmd(['ffprobe', '-v', 'error', '-probesize', '50M', '-analyzeduration', '50M', '-show_entries', 'stream=codec_type,codec_name:format=format_name,duration', '-of', 'json', str(target)], timeout=120))
+                if total > MAX_UPLOAD_BYTES: raise HTTPException(413, f'Video exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit')
+                await asyncio.to_thread(out.write, chunk)  # never block the event loop on disk I/O
+        if total == 0: raise HTTPException(400, 'The uploaded video is empty')
+        log.info('Upload received: name=%r content_type=%r bytes=%d', video.filename, video.content_type, total)
+        try:  # ffprobe in a worker thread: it used to run ON the event loop and froze every other request (incl. progress polls)
+            _, _, _, has_video = await asyncio.to_thread(probe_media, target)
         except FileNotFoundError as exc:
             log.error('ffprobe is not installed on the server')
             raise HTTPException(500, 'Server error: ffprobe is not installed.') from exc
@@ -380,40 +820,37 @@ async def create_upload_job(
             reason = ' '.join(str(exc).split())[-200:]
             log.error('ffprobe rejected upload %r (%d bytes): %s', video.filename, total, reason)
             raise HTTPException(415, f'The server received {total:,} bytes but could not read them as a video (it may be incomplete or corrupted during upload). Reason: {reason}') from exc
-        if not any(stream.get('codec_type') == 'video' for stream in media.get('streams', [])):
-            raise HTTPException(415, 'The uploaded file does not contain a video stream.')
+        if not has_video: raise HTTPException(415, 'The uploaded file does not contain a video stream.')
     except Exception:
-        target.unlink(missing_ok=True)
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
+        target.unlink(missing_ok=True); shutil.rmtree(folder, ignore_errors=True); raise
     finally:
         await video.close()
-    job = {'job_id': jid, 'customer_id': customer_id, 'source_type': 'upload',
-           'source_filename': filename, 'original_filename': Path(video.filename or filename).name,
-           'preset': preset, 'status': 'queued', 'stage': 'queued', 'progress': 0,
-           'error': None, 'clips': [], 'created_at': now()}
-    with db() as c:
-        c.execute('INSERT INTO jobs VALUES(?,?,?,?,?)', (jid, customer_id, json.dumps(job), job['created_at'], job['created_at']))
+    job = {'job_id': jid, 'customer_id': customer_id, 'source_type': 'upload', 'source_filename': filename, 'original_filename': Path(video.filename or filename).name,
+           'preset': preset, 'status': 'queued', 'stage': 'queued', 'progress': 0, 'error': None, 'clips': [], 'created_at': now()}
+    insert_job(job)
     POOL.submit(process_job, jid)
     return {'job_id': jid, 'status': 'queued'}
 
 
 @APP.get('/jobs/{job_id}')
-def job_status(job_id:str,authorization:str|None=Header(default=None)):
-    auth(authorization); job=get_job(job_id)
-    return {k:job.get(k) for k in ('job_id','status','stage','progress','error','clips','download_url')}
+def job_status(job_id: str, response: Response, authorization: str | None = Header(default=None)):
+    auth(authorization); job = get_job(job_id)
+    response.headers['Cache-Control'] = 'no-store'
+    return {k: job.get(k) for k in ('job_id', 'status', 'stage', 'progress', 'error', 'clips', 'download_url')}
+
 
 @APP.get('/jobs/{job_id}/download')
-def download(job_id:str,authorization:str|None=Header(default=None)):
-    auth(authorization); job=get_job(job_id)
-    if job.get('status')!='done': raise HTTPException(404,'Download is not ready')
-    archive=JOBS/job_id/'clips.zip'
-    if not archive.is_file(): raise HTTPException(404,'Archive not found')
-    return FileResponse(archive,media_type='application/zip',filename=f'clipbounty-{job_id[:8]}.zip')
+def download(job_id: str, authorization: str | None = Header(default=None)):
+    auth(authorization); job = get_job(job_id)
+    if job.get('status') != 'done': raise HTTPException(404, 'Download is not ready')
+    archive = JOBS / job_id / 'clips.zip'
+    if not archive.is_file(): raise HTTPException(404, 'Archive not found')
+    return FileResponse(archive, media_type='application/zip', filename=f'clipbounty-{job_id[:8]}.zip')
+
 
 @APP.get('/media/{job_id}/{filename}')
-def media(job_id:str,filename:str):
-    if not re.fullmatch(r'[a-f0-9]{32}',job_id) or not re.fullmatch(r'[a-zA-Z0-9._-]+\.(mp4|jpg)',filename): raise HTTPException(404)
-    p=JOBS/job_id/filename
+def media(job_id: str, filename: str):
+    if not re.fullmatch(r'[a-f0-9]{32}', job_id) or not re.fullmatch(r'[a-zA-Z0-9._-]+\.(mp4|jpg)', filename): raise HTTPException(404)
+    p = JOBS / job_id / filename
     if not p.is_file(): raise HTTPException(404)
-    return FileResponse(p,media_type='video/mp4' if p.suffix=='.mp4' else 'image/jpeg',headers={'Cache-Control':'public, max-age=3600'})
+    return FileResponse(p, media_type='video/mp4' if p.suffix == '.mp4' else 'image/jpeg', headers={'Cache-Control': 'public, max-age=3600'})

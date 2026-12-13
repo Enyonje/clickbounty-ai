@@ -2,6 +2,8 @@ services:
   - type: web
     name: clipbounty-api
     runtime: docker
+    # NOTE: 'starter' has only 512 MB RAM / 0.5 CPU. That is too small for the Whisper "small" model
+    # (the app auto-falls back to "base" there). Use 'standard' (2 GB / 1 CPU) or larger for best results.
     plan: starter
     healthCheckPath: /health
     disk:
@@ -28,4 +30,8 @@ services:
       - key: WHISPER_COMPUTE_TYPE
         value: int8
       - key: WORKER_CONCURRENCY
+        value: "1"
+      - key: JOB_TTL_HOURS
+        value: "168"
+      - key: PRELOAD_WHISPER
         value: "1"

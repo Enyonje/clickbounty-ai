@@ -47,3 +47,24 @@ Source platform access can change and private, age-restricted, DRM-protected or 
 - yt-dlp is upgraded on every boot by `start.sh` (disable with `YTDLP_AUTO_UPDATE=0`). Restarting the service pulls the newest yt-dlp.
 - Failed YouTube downloads are retried with alternate player clients before giving up, and the real yt-dlp error is included in the job error.
 - If YouTube still returns a bot check from your host's datacenter IP, set `YOUTUBE_COOKIES_FILE` (Netscape cookies) or `YTDLP_PROXY` (e.g. a residential proxy), or use direct upload.
+
+## Reliability and performance (v2.2)
+
+**Sizing.** `starter` (512 MB / 0.5 CPU) is too small for the Whisper `small` model; if the server has under ~1.4 GB RAM it automatically uses `base` instead (set `WHISPER_ALLOW_LOW_MEMORY=1` to force). Use `standard` (2 GB) or larger for `small`.
+
+**Persistent disk.** `DATA_DIR` must be a mounted disk (Render: the `/data` disk in `render.yaml`). If it points at `/tmp` or an unmounted folder, every restart/deploy wipes jobs and clips, and the app now warns about this in the logs and at `/health` (`persistent_storage`).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WHISPER_BEAM_SIZE` | `1` | 1 = greedy decoding (fast). Raise to 5 for slightly higher accuracy at ~2-3x the time. |
+| `WHISPER_LANGUAGE` | auto | Set e.g. `en` to skip language detection. |
+| `AUDIO_CHUNK_SECONDS` | `600` | Transcription chunk size; bounds RAM use on long videos. |
+| `PRELOAD_WHISPER` | `1` | Load the model at boot so the first job doesn't wait on a download. |
+| `CLIP_OUTPUT_WIDTH` | `1080` | Set `720` for ~2x faster rendering on small CPUs. |
+| `FFMPEG_PRESET` / `FFMPEG_CRF` | `veryfast` / `22` | Encoder speed/quality. |
+| `RENDER_CONCURRENCY` | auto | Parallel clip renders (2 when 4+ CPUs). |
+| `WORKER_NICE` | `10` | Job threads run at lower CPU priority so the API stays responsive. |
+| `JOB_TTL_HOURS` | `168` | Finished jobs and files are deleted after this long (`0` = keep). |
+| `JOB_MAX_RESUMES` | `2` | A job interrupted by restarts more than this many times is failed instead of looping. |
+| `KEEP_SOURCE` | `0` | Keep the downloaded source video after processing. |
+| `HF_TOKEN` | unset | Optional. Removes the Hugging Face "unauthenticated" warning and raises rate limits. |
