@@ -68,3 +68,10 @@ Source platform access can change and private, age-restricted, DRM-protected or 
 | `JOB_MAX_RESUMES` | `2` | A job interrupted by restarts more than this many times is failed instead of looping. |
 | `KEEP_SOURCE` | `0` | Keep the downloaded source video after processing. |
 | `HF_TOKEN` | unset | Optional. Removes the Hugging Face "unauthenticated" warning and raises rate limits. |
+
+## Crash safety (v2.3)
+
+- **Transcription runs in a separate process** (`app/asr.py`). Its memory is returned to the OS when it exits, and if the kernel kills it for running out of memory only that process dies: the job fails with a clear message and the API stays up. Set `TRANSCRIBE_IN_SUBPROCESS=0` to run it in-process (only sensible on large servers).
+- **Face-tracking frames come from ffmpeg**, not in-process OpenCV video decoding, so a bad stream cannot crash the API.
+- **Work survives restarts.** The transcript and each finished clip are saved as they complete; after a restart the job resumes where it stopped instead of re-transcribing. `JOB_MAX_RESUMES` (default 3) stops a job that keeps killing the server from looping forever, and its failure message names the stage it died in.
+- ffmpeg decoder/filter threads are capped to the available CPUs (it otherwise sizes them from the host machine's core count).

@@ -9,7 +9,7 @@ v2.2 highlights
     no pointless re-compression of MP4s, background model preload.
 """
 from __future__ import annotations
-import os, gc, re, io, uuid, json, wave, zipfile, secrets, subprocess, sqlite3, threading, time, logging, hashlib, math, shutil, bisect, asyncio, contextlib
+import os, sys, gc, re, io, uuid, json, wave, zipfile, secrets, subprocess, sqlite3, threading, time, logging, hashlib, math, shutil, bisect, asyncio, contextlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
@@ -18,7 +18,7 @@ from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form, Resp
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, HttpUrl, field_validator
 
-VERSION = '2.2.1'
+VERSION = '2.3.0'
 logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'), format='%(levelname)s:%(name)s:%(message)s')
 log = logging.getLogger('clipbounty')
 # Hugging Face / httpx log a line per file on every model load; keep real problems, drop the noise.
@@ -77,7 +77,9 @@ WHISPER_BEAM = env_int('WHISPER_BEAM_SIZE', 1, 1, 10)          # 1 = greedy: ~2-
 WHISPER_LANGUAGE = os.getenv('WHISPER_LANGUAGE', '').strip() or None
 AUDIO_OVERLAP_SECONDS = 3
 JOB_TTL_HOURS = env_int('JOB_TTL_HOURS', 168, 0)               # 0 = keep forever
-JOB_MAX_RESUMES = env_int('JOB_MAX_RESUMES', 2, 0)
+JOB_MAX_RESUMES = env_int('JOB_MAX_RESUMES', 3, 0)
+TRANSCRIBE_IN_SUBPROCESS = env_flag('TRANSCRIBE_IN_SUBPROCESS', True)  # isolates model memory + OOM kills from the API
+APP_ROOT = Path(__file__).resolve().parent.parent
 KEEP_SOURCE = env_flag('KEEP_SOURCE', False)
 FFMPEG_PRESET = os.getenv('FFMPEG_PRESET', 'veryfast')
 FFMPEG_CRF = str(env_int('FFMPEG_CRF', 22, 14, 35))
@@ -208,12 +210,12 @@ def init_db():
         resume = []
         for r in rows:
             p = json.loads(r['payload'])
-            resumes = int(p.get('resumes', 0))
+            resumes = int(p.get('resumes', 0)); last_stage = p.get('stage')
             if resumes >= JOB_MAX_RESUMES:
                 # Interrupted again and again => almost certainly crashing the server (out of memory). Stop the loop.
                 p.update(status='failed', stage='failed', progress=1,
-                         error=f'The server kept restarting while processing this video (last stage: {p.get("stage") or "unknown"}). This almost always means it ran out of memory: use a smaller WHISPER_MODEL, a shorter video, or a larger server plan.')
-                log.error('Job %s abandoned after %d interrupted runs (last stage: %s)', r['job_id'], resumes, p.get('stage'))
+                         error=f'The server kept restarting while processing this video (last stage: {last_stage or "unknown"}). This almost always means it ran out of memory: use a smaller WHISPER_MODEL, a shorter video, or a larger server plan.')
+                log.error('Job %s abandoned after %d interrupted runs (last stage: %s)', r['job_id'], resumes, last_stage)
             else:
                 p.update(status='queued', stage='queued', progress=0, error=None, resumes=resumes + 1)
                 resume.append(r['job_id'])
@@ -282,6 +284,8 @@ def cmd(args, timeout=None):
         p = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f'{Path(str(args[0])).name} timed out after {int(timeout or 0)}s') from exc
+    if p.returncode < 0:
+        raise RuntimeError(f'{Path(str(args[0])).name} was killed by signal {-p.returncode} - the server most likely ran out of memory. ' + (p.stderr or '')[-300:])
     if p.returncode: raise RuntimeError((p.stderr or p.stdout)[-2200:] or 'Media processing failed')
     return p.stdout
 
@@ -339,7 +343,7 @@ def wav_duration(path):
 def extract_audio(source, wav):
     """16 kHz mono PCM: tiny, decodes instantly, and lets us transcribe in bounded-memory chunks."""
     try:
-        cmd(['ffmpeg', '-y', '-nostdin', '-v', 'error', '-i', str(source), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav)], timeout=3600)
+        cmd(['ffmpeg', '-y', '-nostdin', '-v', 'error', '-threads', '1', '-i', str(source), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav)], timeout=3600)
     except RuntimeError as exc:
         low = str(exc).lower()
         if 'matches no streams' in low or 'does not contain any stream' in low or 'stream map' in low:
@@ -347,37 +351,54 @@ def extract_audio(source, wav):
         raise
 
 
+_MODEL_PATH = None
+_MODEL_PATH_LOCK = threading.Lock()
+
+
+def resolve_model_path():
+    """Make sure the model files are on DISK (no RAM used) and return their folder. The transcription child loads from there."""
+    global _MODEL_PATH
+    with _MODEL_PATH_LOCK:
+        if _MODEL_PATH is None:
+            from faster_whisper.utils import download_model
+            t = time.time(); _MODEL_PATH = download_model(pick_model())
+            log.info('Whisper model files ready at %s (%.1fs)', _MODEL_PATH, time.time() - t)
+    return _MODEL_PATH
+
+
+def transcribe_in_child(wav, on_progress=None):
+    folder = Path(wav).parent; out = Path(str(wav) + '.words.json'); out.unlink(missing_ok=True)
+    env = dict(os.environ, ASR_MODEL_PATH=str(resolve_model_path()), AUDIO_CHUNK_SECONDS=str(AUDIO_CHUNK_SECONDS), WHISPER_BEAM_SIZE=str(WHISPER_BEAM),
+               WHISPER_LANGUAGE=WHISPER_LANGUAGE or '', WHISPER_CPU_THREADS=str(WHISPER_THREADS), WORKER_NICE=str(WORKER_NICE))
+    errlog = folder / 'asr.log'
+    with open(errlog, 'wb') as err:
+        proc = subprocess.Popen([sys.executable, '-m', 'app.asr', str(wav), str(out)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                text=True, env=env, cwd=str(APP_ROOT))
+        watchdog = threading.Timer(env_int('TRANSCRIBE_TIMEOUT_SECONDS', 6 * 3600, 600), proc.kill); watchdog.daemon = True; watchdog.start()
+        try:
+            for line in proc.stdout:
+                if line.startswith('PROGRESS ') and on_progress:
+                    try: on_progress(float(line.split()[1]))
+                    except ValueError: pass
+            rc = proc.wait()
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None: proc.kill()
+    tail = ' '.join(errlog.read_text(errors='replace').split())[-300:] if errlog.exists() else ''
+    if rc < 0:
+        raise RuntimeError(f'Speech recognition was killed (signal {-rc}) - the server ran out of memory. Use WHISPER_MODEL=base or tiny, a shorter video, or a larger server plan. {tail}')
+    if rc != 0: raise RuntimeError(f'Speech recognition failed: {tail}')
+    words = json.loads(out.read_text())['words']
+    out.unlink(missing_ok=True)
+    return words
+
+
 def transcribe(wav, on_progress=None):
-    import numpy as np
-    model = whisper()
-    words = []
-    lang = WHISPER_LANGUAGE
-    with wave.open(str(wav), 'rb') as wf:
-        rate = wf.getframerate(); total = wf.getnframes() / float(rate)
-        offset = 0.0
-        while offset < total:
-            lo = max(0.0, offset - AUDIO_OVERLAP_SECONDS)
-            hi = min(total, offset + AUDIO_CHUNK_SECONDS + AUDIO_OVERLAP_SECONDS)
-            keep_hi = offset + AUDIO_CHUNK_SECONDS if hi < total else float('inf')
-            wf.setpos(int(lo * rate))
-            audio = np.frombuffer(wf.readframes(int((hi - lo) * rate)), dtype=np.int16).astype(np.float32)
-            audio *= 1.0 / 32768.0  # in place: no second float32 copy
-            log.info('transcribing %.0f-%.0fs of %.0fs (rss=%sMB)', lo, hi, total, rss_mb())
-            segments, info = model.transcribe(
-                audio, language=lang, word_timestamps=True, vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
-                beam_size=WHISPER_BEAM, best_of=1, temperature=[0.0, 0.4], condition_on_previous_text=False)
-            if lang is None and getattr(info, 'language_probability', 0) >= 0.6: lang = info.language  # detect once, reuse
-            for seg in segments:
-                for w in (seg.words or []):
-                    text = (w.word or '').strip(); start = lo + float(w.start)
-                    # Only keep words that belong to this chunk's own span; overlap just gives context at the seams.
-                    if text and offset <= start < keep_hi:
-                        words.append({'start': start, 'end': lo + float(w.end), 'text': text})
-                if on_progress: on_progress(min(1.0, (lo + float(seg.end)) / total))
-            del audio, segments
-            gc.collect()
-            offset += AUDIO_CHUNK_SECONDS
-    words.sort(key=lambda w: w['start'])
+    if TRANSCRIBE_IN_SUBPROCESS:
+        words = transcribe_in_child(wav, on_progress)
+    else:
+        from . import asr
+        words = asr.transcribe_wav(wav, whisper(), AUDIO_CHUNK_SECONDS, AUDIO_OVERLAP_SECONDS, WHISPER_BEAM, WHISPER_LANGUAGE, on_progress, log=log.info)
     if not words: raise RuntimeError('No clear speech was detected. Try a video with spoken audio.')
     return words
 
@@ -429,10 +450,15 @@ _CASCADE = None
 _CASCADE_LOCK = threading.Lock()
 
 
-def face_center(source, start, duration):
-    """Median horizontal face position over 3 sampled frames (0..1), or None -> centre crop.
-    Frames are downscaled to 640px before detection (~4x faster) and a single sampled frame
-    is no longer enough to decide the crop."""
+def grab_frame(source, t, dest):
+    """One downscaled frame via ffmpeg. Decoding happens in a child process, so a bad stream or a memory spike can
+    never take the API down (OpenCV's in-process video decoder could)."""
+    cmd(['ffmpeg', '-y', '-nostdin', '-nostats', '-v', 'error', '-threads', '1', '-ss', f'{max(0.0, t):.3f}', '-i', str(source),
+         '-frames:v', '1', '-vf', 'scale=640:-2', '-q:v', '3', str(dest)], timeout=120)
+
+
+def face_center(source, start, duration, workdir=None):
+    """Median horizontal face position over 3 sampled frames (0..1), or None -> centre crop."""
     global _CASCADE
     try:
         import cv2
@@ -448,23 +474,24 @@ def face_center(source, start, duration):
                 else:
                     _CASCADE = cascade
         if _CASCADE is False: return None
-        cap = cv2.VideoCapture(str(source)); xs = []
+        xs = []; workdir = Path(workdir or DATA)
+        tmp = workdir / f'face-{os.getpid()}-{threading.get_ident()}.jpg'
         try:
             for frac in (.2, .5, .8):
-                cap.set(cv2.CAP_PROP_POS_MSEC, (start + duration * frac) * 1000)
-                ok, frame = cap.read()
-                if not ok or frame is None: continue
-                scale = 640.0 / frame.shape[1] if frame.shape[1] > 640 else 1.0
-                if scale < 1: frame = cv2.resize(frame, None, fx=scale, fy=scale)
+                tmp.unlink(missing_ok=True)
+                try: grab_frame(source, start + duration * frac, tmp)
+                except Exception: continue
+                frame = cv2.imread(str(tmp))
+                if frame is None: continue
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 with _CASCADE_LOCK:
-                    faces, _, weights = _CASCADE.detectMultiScale3(gray, scaleFactor=1.1, minNeighbors=5, minSize=(max(24, int(40 * scale)),) * 2, outputRejectLevels=True)
+                    faces, _, weights = _CASCADE.detectMultiScale3(gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24), outputRejectLevels=True)
                 if len(faces):
                     # Pick the most CONFIDENT detection, not the biggest box: large boxes are often false positives.
                     best = max(range(len(faces)), key=lambda i: float(weights[i]))
                     x, y, w, h = faces[best]; xs.append((x + w / 2) / gray.shape[1])
         finally:
-            cap.release()
+            tmp.unlink(missing_ok=True)
         if xs:
             xs.sort(); return max(0.0, min(1.0, xs[len(xs) // 2]))
     except Exception as e:
@@ -628,14 +655,14 @@ def sha256_file(path):
 def render_clip(job, jid, folder, source, words, starts, index, score, start, end):
     length = end - start; name = f'{jid[:8]}-{index + 1:02d}'
     output = folder / f'{name}.mp4'; thumb = folder / f'{name}.jpg'; ass = folder / f'{name}.ass'
-    center = face_center(source, start, length)
+    center = face_center(source, start, length, folder)
     # 9:16 crop follows the detected speaker's horizontal position where possible.
     if center is None: crop = "crop='min(iw,ih*9/16)':ih:(iw-ow)/2:0"
     else: crop = f"crop='min(iw,ih*9/16)':ih:'max(0,min(iw-ow,{center:.5f}*iw-ow/2))':0"
     make_ass(words, starts, start, end, ass, job['preset'])
     vf = f"{crop},scale={OUT_W}:{OUT_H},setsar=1,subtitles={str(ass).replace(chr(92), chr(92) * 2).replace(':', chr(92) + ':')}"
-    cmd(['ffmpeg', '-y', '-nostdin', '-nostats', '-v', 'error', '-ss', f'{start:.3f}', '-i', str(source), '-t', f'{length:.3f}',
-         '-map', '0:v:0', '-map', '0:a:0?', '-vf', vf,
+    cmd(['ffmpeg', '-y', '-nostdin', '-nostats', '-v', 'error', '-threads', str(FFMPEG_THREADS), '-ss', f'{start:.3f}', '-i', str(source), '-t', f'{length:.3f}',
+         '-filter_threads', str(FFMPEG_THREADS), '-map', '0:v:0', '-map', '0:a:0?', '-vf', vf,
          '-c:v', 'libx264', '-preset', FFMPEG_PRESET, '-crf', FFMPEG_CRF, '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-threads', str(FFMPEG_THREADS),
          '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-movflags', '+faststart', '-metadata', f'comment=ClipBounty {uuid.uuid4().hex}', str(output)], timeout=1800)
     cmd(['ffmpeg', '-y', '-nostdin', '-nostats', '-v', 'error', '-ss', '1', '-i', str(output), '-frames:v', '1', '-vf', 'scale=540:-2', '-q:v', '4', str(thumb)], timeout=120)
@@ -646,7 +673,7 @@ def render_clip(job, jid, folder, source, words, starts, index, score, start, en
 
 def cleanup_heavy_files(folder):
     """Sources (up to GBs) and the audio extract are only needed while processing."""
-    for pattern in ('audio.wav', '*.ass'):
+    for pattern in ('audio.wav', '*.ass', 'transcript.json', '*.clip.json', 'asr.log', '*.words.json', 'face-*.jpg'):
         for p in folder.glob(pattern): p.unlink(missing_ok=True)
     if not KEEP_SOURCE:
         for pattern in ('source.*', 'uploaded-source.*'):
@@ -656,6 +683,10 @@ def cleanup_heavy_files(folder):
 def short_error(e):
     msg = ' '.join(str(e).split()) or e.__class__.__name__
     return msg if len(msg) <= 500 else '…' + msg[-480:]
+
+
+def write_json_atomic(path, data):
+    tmp = Path(str(path) + '.tmp'); tmp.write_text(json.dumps(data)); os.replace(tmp, path)
 
 
 def process_job(jid):
@@ -671,49 +702,73 @@ def process_job(jid):
             source = folder / job['source_filename']
             if not source.is_file(): raise RuntimeError('Uploaded source file is missing. Please upload the video again.')
         else:
-            source = folder / 'source.mp4'
-            try:
-                download_source(job['url'], source)
-            except Exception as download_error:
-                raise friendly_download_error(download_error) from download_error
-            if not source.exists():
-                found = [p for p in folder.glob('source.*') if p.suffix != '.part']
-                if not found: raise RuntimeError('The source video could not be downloaded.')
-                source = found[0]
+            existing = [p for p in folder.glob('source.*') if p.suffix not in ('.part', '.ytdl')]
+            if existing:
+                source = existing[0]; log.info('Job %s: reusing already-downloaded source', jid[:8])  # resumed after a restart
+            else:
+                source = folder / 'source.mp4'
+                try:
+                    download_source(job['url'], source)
+                except Exception as download_error:
+                    raise friendly_download_error(download_error) from download_error
+                if not source.exists():
+                    found = [p for p in folder.glob('source.*') if p.suffix not in ('.part', '.ytdl')]
+                    if not found: raise RuntimeError('The source video could not be downloaded.')
+                    source = found[0]
         duration, size, has_audio, has_video = probe_media(source)
         if not has_video: raise RuntimeError('This file does not contain a video stream.')
         if not has_audio: raise RuntimeError('This video has no audio track, so there is nothing to transcribe.')
         if size > MAX_SOURCE_BYTES: raise RuntimeError('Source video exceeds the configured file-size limit.')
         if duration > MAX_SOURCE_SECONDS: raise RuntimeError(f'Source video exceeds the {MAX_SOURCE_SECONDS // 60}-minute limit.')
 
-        update(job, stage='extracting_audio', progress=.10)
-        wav = folder / 'audio.wav'; extract_audio(source, wav)
-        duration = duration or wav_duration(wav)
-        if duration < MIN_CLIP + 5: raise RuntimeError(f'Source video must be at least {MIN_CLIP + 5} seconds long.')
-        if duration > MAX_SOURCE_SECONDS: raise RuntimeError(f'Source video exceeds the {MAX_SOURCE_SECONDS // 60}-minute limit.')
+        # Checkpoint: if the server restarted after transcription finished, don't transcribe again.
+        words = None; transcript = folder / 'transcript.json'
+        if transcript.is_file():
+            try:
+                saved = json.loads(transcript.read_text()); words = saved['words']; duration = saved.get('duration') or duration
+                log.info('Job %s: resuming from saved transcript (%d words)', jid[:8], len(words))
+            except Exception:
+                transcript.unlink(missing_ok=True); words = None
+        if words is None:
+            update(job, stage='extracting_audio', progress=.10)
+            wav = folder / 'audio.wav'; extract_audio(source, wav)
+            duration = duration or wav_duration(wav)
+            if duration < MIN_CLIP + 5: raise RuntimeError(f'Source video must be at least {MIN_CLIP + 5} seconds long.')
+            if duration > MAX_SOURCE_SECONDS: raise RuntimeError(f'Source video exceeds the {MAX_SOURCE_SECONDS // 60}-minute limit.')
+            update(job, stage='transcribing', progress=.12)
+            last = {'p': 0.12}
 
-        update(job, stage='transcribing', progress=.12)
-        last = {'p': 0.12}
+            def on_progress(frac):  # real progress through the (slowest) transcription step, throttled to cut DB writes
+                p = round(.12 + .16 * frac, 3)
+                if p - last['p'] >= .01: last['p'] = p; update(job, progress=p)
+            words = transcribe(wav, on_progress)
+            write_json_atomic(transcript, {'words': words, 'duration': duration})
+            wav.unlink(missing_ok=True)
+            if FREE_MODEL_AFTER_USE and not TRANSCRIBE_IN_SUBPROCESS: release_model()
+        elif duration < MIN_CLIP + 5:
+            raise RuntimeError(f'Source video must be at least {MIN_CLIP + 5} seconds long.')
 
-        def on_progress(frac):  # real progress through the (slowest) transcription step, throttled to cut DB writes
-            p = round(.12 + .16 * frac, 3)
-            if p - last['p'] >= .01: last['p'] = p; update(job, progress=p)
-        words = transcribe(wav, on_progress)
-        wav.unlink(missing_ok=True)
-        if FREE_MODEL_AFTER_USE: release_model()
         update(job, stage='finding_moments', progress=.28)
         starts = [w['start'] for w in words]
         segments = choose_segments(words, duration, CLIP_COUNT)
         if len(segments) < 5: raise RuntimeError('Not enough speech was detected to create five usable clips.')
 
-        done = {}; failures = []; total = len(segments)
-        update(job, stage='cropping', progress=.32)
+        done = {}; failures = []; total = len(segments); todo = []
+        for i, (sc, st, en) in enumerate(segments):  # clips finished before a restart are reused
+            name = f'{jid[:8]}-{i + 1:02d}'; side = folder / f'{name}.clip.json'
+            if side.is_file() and (folder / f'{name}.mp4').is_file() and (folder / f'{name}.jpg').is_file():
+                try: done[i] = json.loads(side.read_text()); continue
+                except Exception: pass
+            todo.append((i, sc, st, en))
+        if done: log.info('Job %s: %d/%d clips already rendered, resuming', jid[:8], len(done), total)
+        update(job, stage='cropping', progress=.32 + .58 * len(done) / total, clips=[done[k] for k in sorted(done)])
         with ThreadPoolExecutor(max_workers=RENDER_WORKERS) as ex:
-            futures = {ex.submit(render_clip, job, jid, folder, source, words, starts, i, sc, st, en): i for i, (sc, st, en) in enumerate(segments)}
+            futures = {ex.submit(render_clip, job, jid, folder, source, words, starts, i, sc, st, en): i for i, sc, st, en in todo}
             for fut in as_completed(futures):
                 i = futures[fut]
                 try:
                     done[i] = fut.result()
+                    write_json_atomic(folder / f"{done[i]['id']}.clip.json", done[i])
                 except Exception as exc:
                     log.error('Clip %d of job %s failed: %s', i + 1, jid, short_error(exc)); failures.append(exc)
                     continue
@@ -768,11 +823,11 @@ def background_boot():
     except Exception:
         log.exception('ensure_deno failed')
     refresh_versions()
-    if PRELOAD_WHISPER:
-        try:
-            whisper()  # download/load now, not in the middle of the first customer's job
-        except Exception:
-            log.exception('Whisper preload failed (it will be retried when the first job runs)')
+    try:
+        resolve_model_path()  # download model FILES now (disk only, no RAM), not in the middle of the first customer's job
+        if PRELOAD_WHISPER and not TRANSCRIBE_IN_SUBPROCESS: whisper()
+    except Exception:
+        log.exception('Whisper preload failed (it will be retried when the first job runs)')
     while True:
         purge_old_jobs()
         time.sleep(3600)
@@ -800,7 +855,7 @@ def health():
             'deno': deno_path() is not None, 'deno_path': deno_path(), 'deno_version': HEALTH_INFO['deno_version'],
             'build': os.getenv('BUILD_MARKER'), 'user': os.getenv('USER') or str(os.getuid()),
             'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None, 'configured': bool(API_KEY),
-            'whisper_model': WHISPER_MODEL, 'whisper_model_in_use': MODEL_NAME, 'whisper_ready': MODEL is not None,
+            'whisper_model': WHISPER_MODEL, 'whisper_model_effective': pick_model(), 'whisper_files_ready': _MODEL_PATH is not None, 'transcribe_in_subprocess': TRANSCRIBE_IN_SUBPROCESS,
             'cpus': CPUS, 'memory_limit_mb': mem, 'memory_source': MEM_SOURCE, 'low_memory_mode': LOW_MEM, 'audio_chunk_seconds': AUDIO_CHUNK_SECONDS, 'output': f'{OUT_W}x{OUT_H}', 'rss_mb': rss_mb(), 'active_jobs': len(ACTIVE),
             'persistent_storage': PERSISTENT, 'data_dir': str(DATA)}
 
